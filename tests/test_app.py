@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from fastapi.testclient import TestClient
 from app import (
     app,
+    is_dailymotion_link,
     extract_dailymotion_fallback,
     extract_video_links,
     search_donghua,
@@ -135,6 +136,51 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         self.assertTrue(data["success"])
         self.assertEqual(data["source"], "dailymotion_fallback")
         self.assertEqual(data["links"], ["https://www.dailymotion.com/embed/video/x998877"])
+
+    @patch("app.requests.get")
+    def test_pembed_non_dm_with_dm_in_html_prioritizes_dailymotion(self, mock_get):
+        """Verify that when #pembed has a non-Dailymotion stream, but Dailymotion is present elsewhere,
+        Dailymotion gets top priority (index 0) and the #pembed stream is kept as fallback."""
+        mock_response = MagicMock()
+        mock_response.text = """
+        <html>
+            <body>
+                <div id="pembed">
+                    <div>
+                        <iframe src="https://otherstream.com/embed/xyz789"></iframe>
+                    </div>
+                </div>
+                <script>
+                    var streamSource = "https://geo.dailymotion.com/player/xbj0x.html?video=k777888";
+                </script>
+            </body>
+        </html>
+        """
+        mock_response.raise_for_status.return_value = None
+        mock_get.return_value = mock_response
+
+        response = client.post("/api/extract", json={"url": "https://anime-site.com/watch/ep-mixed"})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["source"], "dailymotion_fallback")
+        # Dailymotion must be first for default SaveTheVideo follow-up
+        self.assertEqual(data["links"][0], "https://geo.dailymotion.com/player/xbj0x.html?video=k777888")
+        # Non-Dailymotion #pembed link is preserved
+        self.assertEqual(data["links"][1], "https://otherstream.com/embed/xyz789")
+
+    def test_is_dailymotion_link_validation(self):
+        """Verify is_dailymotion_link correctly identifies valid streams and discards junk/assets."""
+        self.assertTrue(is_dailymotion_link("https://www.dailymotion.com/embed/video/x123"))
+        self.assertTrue(is_dailymotion_link("https://geo.dailymotion.com/player/xbj0x.html?video=k123"))
+        self.assertTrue(is_dailymotion_link("https://www.dailymotion.com/video/x123"))
+
+        # Invalid/junk links
+        self.assertFalse(is_dailymotion_link("https://geo.dailymotion.com/player/xbj0x.js"))
+        self.assertFalse(is_dailymotion_link("https://www.dailymotion.com/crawler/video/x123"))
+        self.assertFalse(is_dailymotion_link("https://static1.dailymotion.com/images/logo.png"))
+        self.assertFalse(is_dailymotion_link("https://youtube.com/watch?v=123"))
+        self.assertFalse(is_dailymotion_link(""))
 
     @patch("app.requests.get")
     def test_no_links_found(self, mock_get):

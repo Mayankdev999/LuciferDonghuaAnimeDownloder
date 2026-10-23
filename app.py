@@ -99,10 +99,28 @@ def clean_episode_number(raw_num: str) -> str:
     return cleaned or raw_num.strip()
 
 
+def is_dailymotion_link(url: str) -> bool:
+    """Checks if a URL is a valid Dailymotion video player or stream link."""
+    if not url or not isinstance(url, str):
+        return False
+    if not re.search(r'dailymotion\.com', url, re.I):
+        return False
+    # Discard non-HTTP, static asset files, and crawler links
+    if not url.startswith("http"):
+        return False
+    if re.search(r'\.(?:js|css|json|png|jpg|jpeg|svg|webp)(?:\?|$)', url, re.I):
+        return False
+    if "/crawler/" in url:
+        return False
+    return True
+
+
 def extract_dailymotion_fallback(html: str) -> List[str]:
     """Finds, filters, and ranks Dailymotion player links (excluding scripts and crawlers)."""
-    pattern = r'"([^"]*dailymotion\.com[^"]*)"'
+    pattern = r'["\']([^"\']*dailymotion\.com[^"\']*)["\']'
     raw_matches = re.findall(pattern, html)
+    bare_pattern = r'(https?:[\\/]+[a-zA-Z0-9\.\-_]*dailymotion\.com[^\s"\'<>]+)'
+    raw_matches.extend(re.findall(bare_pattern, html))
 
     cleaned_links: List[str] = []
     for match in raw_matches:
@@ -110,12 +128,7 @@ def extract_dailymotion_fallback(html: str) -> List[str]:
         if clean_url.startswith("//"):
             clean_url = f"https:{clean_url}"
 
-        # Discard non-HTTP, static asset files, and crawler links
-        if not clean_url.startswith("http"):
-            continue
-        if re.search(r'\.(?:js|css|json|png|jpg|jpeg|svg|webp)(?:\?|$)', clean_url, re.I):
-            continue
-        if "/crawler/" in clean_url:
+        if not is_dailymotion_link(clean_url):
             continue
 
         cleaned_links.append(clean_url)
@@ -128,8 +141,8 @@ def extract_dailymotion_fallback(html: str) -> List[str]:
         # Priority 1: Standard /embed/video/
         if "/embed/video/" in url:
             return 1
-        # Priority 2: Other HTML player embeds
-        if re.search(r'/player/.*\.html', url, re.I):
+        # Priority 2: Other HTML player embeds or video watch URLs
+        if re.search(r'/player/.*\.html', url, re.I) or "/video/" in url:
             return 2
         # Priority 3: Other valid links
         return 3
@@ -141,7 +154,7 @@ def extract_dailymotion_fallback(html: str) -> List[str]:
 
 
 def extract_video_links(target_url: str) -> dict:
-    """Extracts embedded iframe or Dailymotion fallback links from episode page."""
+    """Extracts stream links with priority for #pembed Dailymotion, then global Dailymotion, then #pembed fallback."""
     raw_html, error = fetch_html(target_url)
     if error or not raw_html:
         return {
@@ -153,31 +166,73 @@ def extract_video_links(target_url: str) -> dict:
 
     soup = BeautifulSoup(raw_html, "html.parser")
 
-    # Stage 1: DOM Selector (#pembed div iframe or #pembed iframe)
-    iframe = soup.select_one("#pembed div iframe") or soup.select_one("#pembed iframe")
-    if iframe and iframe.get("src"):
-        src_link = iframe["src"].strip()
-        if src_link:
-            resolved_url = urljoin(target_url, src_link)
-            return {
-                "success": True,
-                "links": [resolved_url],
-                "source": "iframe_selector",
-                "error": None,
-            }
+    # Step 1: Look for stream link inside #pembed
+    pembed_links: List[str] = []
+    pembed_el = soup.select_one("#pembed")
+    if pembed_el:
+        if pembed_el.name == "iframe" and (pembed_el.get("src") or pembed_el.get("data-src")):
+            s = (pembed_el.get("src") or pembed_el.get("data-src") or "").strip()
+            if s and not s.startswith(("about:", "javascript:")):
+                resolved = urljoin(target_url, s)
+                if resolved.startswith("//"):
+                    resolved = f"https:{resolved}"
+                pembed_links.append(resolved)
+        else:
+            for ifr in pembed_el.select("iframe"):
+                s = (ifr.get("src") or ifr.get("data-src") or "").strip()
+                if s and not s.startswith(("about:", "javascript:")):
+                    resolved = urljoin(target_url, s)
+                    if resolved.startswith("//"):
+                        resolved = f"https:{resolved}"
+                    pembed_links.append(resolved)
+            for meta in pembed_el.select("meta[itemprop='embedUrl'], meta[content]"):
+                content = (meta.get("content") or "").strip()
+                if content and is_dailymotion_link(content):
+                    pembed_links.append(content)
+            if not pembed_links:
+                for tag in pembed_el.select("embed[src], source[src], video[src], a[href]"):
+                    s = (tag.get("src") or tag.get("href") or "").strip()
+                    if s and not s.startswith(("about:", "javascript:")):
+                        resolved = urljoin(target_url, s)
+                        if resolved.startswith("//"):
+                            resolved = f"https:{resolved}"
+                        pembed_links.append(resolved)
+                        break
 
-    # Stage 2: Fallback Regex Search for Dailymotion links
+    # Check if any link inside #pembed is Dailymotion
+    dm_in_pembed = [l for l in pembed_links if is_dailymotion_link(l)]
+    if dm_in_pembed:
+        # Dailymotion found inside #pembed -> Stop at that and return it for SaveTheVideo
+        return {
+            "success": True,
+            "links": dm_in_pembed,
+            "source": "iframe_selector",
+            "error": None,
+        }
+
+    # Step 2: Dailymotion isn't inside #pembed -> search entire HTML for Dailymotion
     dm_links = extract_dailymotion_fallback(raw_html)
     if dm_links:
         resolved_dm_links = [urljoin(target_url, link) for link in dm_links]
+        # Dailymotion given top priority, followed by whatever non-Dailymotion stream was in #pembed
+        combined = list(dict.fromkeys(resolved_dm_links + pembed_links))
         return {
             "success": True,
-            "links": resolved_dm_links,
+            "links": combined,
             "source": "dailymotion_fallback",
             "error": None,
         }
 
-    # Stage 3: No links found
+    # Step 3: No Dailymotion found anywhere -> give whatsoever was inside #pembed
+    if pembed_links:
+        return {
+            "success": True,
+            "links": pembed_links,
+            "source": "iframe_selector",
+            "error": None,
+        }
+
+    # Step 4: Neither Dailymotion nor #pembed found
     return {
         "success": False,
         "error": "No embedded iframe (#pembed) or Dailymotion video source links were found on the page.",
