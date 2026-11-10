@@ -36,10 +36,12 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         css_res = client.get("/static/style.css")
         self.assertEqual(css_res.status_code, 200)
         self.assertIn("--bg-base", css_res.text)
+        self.assertIn(".ep-btn.today-episode", css_res.text)
 
         js_res = client.get("/static/script.js")
         self.assertEqual(js_res.status_code, 200)
         self.assertIn("theanimelink_bookmarks", js_res.text)
+        self.assertIn("isEpisodeReleasedToday", js_res.text)
 
     def test_extract_dailymotion_fallback_regex(self):
         """Verify regex extraction of quoted Dailymotion URLs, bad link filtering, and prioritization."""

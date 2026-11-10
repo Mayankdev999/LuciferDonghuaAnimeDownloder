@@ -1007,6 +1007,44 @@ body {
     letter-spacing: 0.4px;
 }
 
+/* Today's Released Episode Highlight (Purplish Background) */
+.ep-btn.today-episode {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.30), rgba(168, 85, 247, 0.18));
+    border-color: rgba(168, 85, 247, 0.65);
+    color: #e9d5ff;
+    box-shadow: 0 0 14px rgba(139, 92, 246, 0.28);
+}
+
+.ep-btn.today-episode:hover:not(:disabled) {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.45), rgba(168, 85, 247, 0.30));
+    border-color: #a855f7;
+    color: #ffffff;
+    box-shadow: 0 4px 16px rgba(139, 92, 246, 0.45);
+}
+
+.ep-btn.today-episode:not(.downloaded):not(.last-downloaded)::after {
+    content: "TODAY";
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    font-size: 0.52rem;
+    color: #d8b4fe;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+}
+
+.ep-btn.today-episode.downloaded {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.28), rgba(16, 185, 129, 0.20));
+    border-color: rgba(168, 85, 247, 0.65);
+    color: #e9d5ff;
+}
+
+.ep-btn.today-episode.last-downloaded {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(139, 92, 246, 0.36));
+    border-color: rgba(168, 85, 247, 0.70);
+    color: #fef08a;
+}
+
 /* Episode Action Modal */
 .modal-overlay {
     position: fixed;

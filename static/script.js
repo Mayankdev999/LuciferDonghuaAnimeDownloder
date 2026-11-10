@@ -966,6 +966,78 @@ document.addEventListener('DOMContentLoaded', () => {
         renderEpisodeGrid();
     });
 
+    const MONTH_NAME_MAP = {
+        jan: 0, january: 0,
+        feb: 1, february: 1,
+        mar: 2, march: 2,
+        apr: 3, april: 3,
+        may: 4,
+        jun: 5, june: 5,
+        jul: 6, july: 6,
+        aug: 7, august: 7,
+        sep: 8, september: 8,
+        oct: 9, october: 9,
+        nov: 10, november: 10,
+        dec: 11, december: 11
+    };
+
+    function parseEpisodeDate(dateStr) {
+        if (!dateStr || typeof dateStr !== 'string') return null;
+        const s = dateStr.trim().toLowerCase();
+        if (s.includes('today') || s.includes('hours ago') || s.includes('mins ago') || s.includes('minute')) {
+            const now = new Date();
+            return { year: now.getFullYear(), month: now.getMonth(), day: now.getDate() };
+        }
+
+        // 1. "Month Day, Year" e.g. "November 10, 2026"
+        const m1 = s.match(/([a-z]+)\s+(\d{1,2}),?\s+(\d{4})/);
+        if (m1 && MONTH_NAME_MAP[m1[1]] !== undefined) {
+            return {
+                year: parseInt(m1[3], 10),
+                month: MONTH_NAME_MAP[m1[1]],
+                day: parseInt(m1[2], 10)
+            };
+        }
+
+        // 2. "Day Month Year" e.g. "10 November 2026"
+        const m2 = s.match(/(\d{1,2})\s+([a-z]+),?\s+(\d{4})/);
+        if (m2 && MONTH_NAME_MAP[m2[2]] !== undefined) {
+            return {
+                year: parseInt(m2[3], 10),
+                month: MONTH_NAME_MAP[m2[2]],
+                day: parseInt(m2[1], 10)
+            };
+        }
+
+        // 3. ISO / slash format "YYYY-MM-DD" or "YYYY/MM/DD"
+        const m3 = s.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+        if (m3) {
+            return {
+                year: parseInt(m3[1], 10),
+                month: parseInt(m3[2], 10) - 1,
+                day: parseInt(m3[3], 10)
+            };
+        }
+
+        return null;
+    }
+
+    function isEpisodeReleasedToday(ep, altText) {
+        const candidates = [ep ? ep.date : '', altText || ''];
+        const now = new Date();
+        const curYear = now.getFullYear();
+        const curMonth = now.getMonth();
+        const curDay = now.getDate();
+
+        for (const str of candidates) {
+            const parsed = parseEpisodeDate(str);
+            if (parsed && parsed.year === curYear && parsed.month === curMonth && parsed.day === curDay) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function renderEpisodeGrid() {
         episodesGrid.innerHTML = '';
         if (!currentEpisodes || currentEpisodes.length === 0) {
@@ -1006,7 +1078,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // Clean hover tooltip
             const releaseInfo = ep.date ? ` (Released: ${ep.date})` : '';
-            epBtn.title = `Episode ${ep.num}${releaseInfo}`;
+            const tooltipText = `Episode ${ep.num}${releaseInfo}`;
+            epBtn.title = tooltipText;
+            epBtn.setAttribute('alt', tooltipText);
+
+            // Check if released today (same day, month, and year)
+            const isToday = isEpisodeReleasedToday(ep, tooltipText);
+            if (isToday) {
+                epBtn.classList.add('today-episode');
+            }
 
             // Check if downloaded or last downloaded
             const isDownloaded = isEpisodeDownloaded(currentSeriesData.url, ep.num);
