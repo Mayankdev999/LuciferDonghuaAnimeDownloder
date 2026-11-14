@@ -42,6 +42,7 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         self.assertEqual(js_res.status_code, 200)
         self.assertIn("theanimelink_bookmarks", js_res.text)
         self.assertIn("isEpisodeReleasedToday", js_res.text)
+        self.assertIn("syncWithCloud", js_res.text)
 
     def test_extract_dailymotion_fallback_regex(self):
         """Verify regex extraction of quoted Dailymotion URLs, bad link filtering, and prioritization."""
@@ -491,6 +492,80 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         self.assertIn("2", downloaded)
         self.assertIn("3", downloaded)
         self.assertEqual(vault["progress"]["https://luciferdonghua.in/anime/a/"]["last_ep_num"], "3")
+
+    def test_sync_legend_mobile_laptop_reconciliation(self):
+        """Simulate user's exact scenario:
+        1. Laptop pairs with key 'legend', bookmarks BTTH, watches Ep 1-5.
+        2. Mobile pairs with key 'legend', watches Ep 6 (with 'timestamp'), bookmarks Renegade Immortal.
+        3. Mobile pushes/re-syncs: cloud stores union of 1-6 and last_ep_num='6'.
+        4. Laptop re-syncs: laptop's older watch log does NOT overwrite Ep 6,
+           and cloud returns concatenated bookmarks and all episodes 1-6.
+        """
+        import uuid
+        sync_key = f"legend-{uuid.uuid4().hex[:6]}"
+
+        # Step 1: Laptop watches Ep 1-5
+        laptop_push = client.post("/api/sync/push", json={
+            "key": sync_key,
+            "bookmarks": [{"title": "BTTH", "url": "https://luciferdonghua.in/anime/btth/"}],
+            "progress": {
+                "https://luciferdonghua.in/anime/btth/": {
+                    "downloaded_eps": ["1", "2", "3", "4", "5"],
+                    "last_ep_num": "5",
+                    "timestamp": 1000,
+                }
+            }
+        })
+        self.assertEqual(laptop_push.status_code, 200)
+        self.assertEqual(laptop_push.json()["data"]["progress"]["https://luciferdonghua.in/anime/btth/"]["last_ep_num"], "5")
+
+        # Step 2: Mobile watches Ep 6 and bookmarks Renegade Immortal
+        mobile_push = client.post("/api/sync/push", json={
+            "key": sync_key,
+            "bookmarks": [
+                {"title": "BTTH", "url": "https://luciferdonghua.in/anime/btth/"},
+                {"title": "Renegade Immortal", "url": "https://luciferdonghua.in/anime/renegade/"}
+            ],
+            "progress": {
+                "https://luciferdonghua.in/anime/btth/": {
+                    "downloaded_eps": ["1", "2", "3", "4", "5", "6"],
+                    "last_ep_num": "6",
+                    "timestamp": 2000,
+                }
+            }
+        })
+        self.assertEqual(mobile_push.status_code, 200)
+        mobile_data = mobile_push.json()["data"]
+
+        # Verify cloud concatenated bookmarks and episodes
+        bm_titles = [b["title"] for b in mobile_data["bookmarks"]]
+        self.assertIn("BTTH", bm_titles)
+        self.assertIn("Renegade Immortal", bm_titles)
+        self.assertEqual(mobile_data["progress"]["https://luciferdonghua.in/anime/btth/"]["downloaded_eps"], ["1", "2", "3", "4", "5", "6"])
+        self.assertEqual(mobile_data["progress"]["https://luciferdonghua.in/anime/btth/"]["last_ep_num"], "6")
+
+        # Step 3: Laptop re-syncs with its earlier local state
+        laptop_resync = client.post("/api/sync/push", json={
+            "key": sync_key,
+            "bookmarks": [{"title": "BTTH", "url": "https://luciferdonghua.in/anime/btth/"}],
+            "progress": {
+                "https://luciferdonghua.in/anime/btth/": {
+                    "downloaded_eps": ["1", "2", "3", "4", "5"],
+                    "last_ep_num": "5",
+                    "timestamp": 1000,
+                }
+            }
+        })
+        self.assertEqual(laptop_resync.status_code, 200)
+        laptop_data = laptop_resync.json()["data"]
+
+        # Critical assertion: laptop's older state DID NOT overwrite mobile's Ep 6!
+        self.assertEqual(laptop_data["progress"]["https://luciferdonghua.in/anime/btth/"]["last_ep_num"], "6")
+        self.assertIn("6", laptop_data["progress"]["https://luciferdonghua.in/anime/btth/"]["downloaded_eps"])
+        # All bookmarks preserved
+        resync_bms = [b["title"] for b in laptop_data["bookmarks"]]
+        self.assertIn("BTTH", resync_bms)
+        self.assertIn("Renegade Immortal", resync_bms)
 
     def test_sync_invalid_key(self):
         """Verify validation errors on invalid sync keys."""

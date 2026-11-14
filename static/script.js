@@ -97,6 +97,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const syncModalBtn = document.getElementById('sync-modal-btn');
     const syncBtnLabel = document.getElementById('sync-btn-label');
     const syncBtnIndicator = document.getElementById('sync-btn-indicator');
+    const syncQuickResyncBtn = document.getElementById('sync-quick-resync-btn');
     const syncModal = document.getElementById('sync-modal');
     const syncModalCloseBtn = document.getElementById('sync-modal-close-btn');
     const syncStatusBox = document.getElementById('sync-status-box');
@@ -115,7 +116,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let previousActiveTab = 'bookmarks-tab';
     let directLinks = [];
     let currentModalStreamUrl = '';
-    let cloudPushTimeout = null;
+    let currentModalEpisode = null;
+    let isSyncing = false;
 
     // LocalStorage Keys
     const LS_BOOKMARKS_KEY = 'theanimelink_bookmarks';
@@ -161,7 +163,7 @@ document.addEventListener('DOMContentLoaded', () => {
         updateBookmarksCountBadge();
         renderBookmarksTab();
         updateSeriesBookmarkButton();
-        scheduleCloudPush(); // Auto-sync to cloud
+        syncWithCloud(false); // Immediately sync bookmark change to cloud
     }
 
     function getAllProgress() {
@@ -177,37 +179,44 @@ document.addEventListener('DOMContentLoaded', () => {
         return progress[animeUrl] || null;
     }
 
-    // Records an episode download in per-anime history
+    // Records an episode watch/download in per-anime history & immediately auto-syncs
     function setAnimeProgress(animeUrl, episode) {
+        if (!animeUrl || !episode) return;
         const progress = getAllProgress();
         const existing = progress[animeUrl] || { downloaded_eps: [] };
 
-        const downloadedSet = new Set(existing.downloaded_eps || []);
-        if (episode.num) downloadedSet.add(episode.num);
+        const strNum = String(episode.num || '').trim();
+        const downloadedSet = new Set((existing.downloaded_eps || []).map(e => String(e).trim()).filter(Boolean));
+        if (strNum) downloadedSet.add(strNum);
 
+        const now = Date.now();
         progress[animeUrl] = {
             downloaded_eps: Array.from(downloadedSet),
-            last_ep_num: episode.num,
-            last_ep_title: episode.title || '',
-            last_ep_url: episode.url,
-            timestamp: Date.now()
+            last_ep_num: strNum || existing.last_ep_num || '',
+            last_ep_title: episode.title || existing.last_ep_title || '',
+            last_ep_url: episode.url || existing.last_ep_url || '',
+            last_downloaded_at: now,
+            timestamp: now
         };
 
         localStorage.setItem(LS_PROGRESS_KEY, JSON.stringify(progress));
 
         updateSeriesProgressBadge();
         renderBookmarksTab();
-        scheduleCloudPush(); // Auto-sync to cloud
+
+        // Immediately auto-sync with cloud so other devices get it without delay
+        syncWithCloud(false);
     }
 
     function isEpisodeDownloaded(animeUrl, epNum) {
         const progress = getAnimeProgress(animeUrl);
         if (!progress || !progress.downloaded_eps) return false;
-        return progress.downloaded_eps.includes(epNum);
+        const strNum = String(epNum).trim();
+        return progress.downloaded_eps.some(e => String(e).trim() === strNum);
     }
 
     // ----------------------------------------------------------------
-    // 1.5. CLOUD SYNC ENGINE (Multi-Device Sync via Secret Key)
+    // 1.5. CLOUD SYNC ENGINE (Bi-Directional Concatenation & Multi-Device Sync)
     // ----------------------------------------------------------------
 
     function getSyncKey() {
@@ -238,17 +247,19 @@ document.addEventListener('DOMContentLoaded', () => {
             syncModalBtn.classList.add('connected');
             syncBtnLabel.textContent = `Synced: ${key}`;
             syncBtnIndicator.classList.remove('hidden');
+            if (syncQuickResyncBtn) syncQuickResyncBtn.classList.remove('hidden');
 
             if (syncStatusBox) syncStatusBox.className = 'sync-status-box connected';
             if (syncStatusTitle) syncStatusTitle.textContent = `Connected: "${key}"`;
-            if (syncStatusDesc) syncStatusDesc.textContent = 'Bookmarks and downloaded episode history are actively synced with the cloud.';
+            if (syncStatusDesc) syncStatusDesc.textContent = 'Bookmarks and watched episode history are actively synced in real-time with the cloud.';
             if (syncKeyInput) syncKeyInput.value = key;
-            if (syncSaveText) syncSaveText.textContent = 'Sync Now';
+            if (syncSaveText) syncSaveText.textContent = '🔄 Re-Sync Now';
             if (syncDisconnectBtn) syncDisconnectBtn.classList.remove('hidden');
         } else {
             syncModalBtn.classList.remove('connected');
             syncBtnLabel.textContent = 'Sync Devices';
             syncBtnIndicator.classList.add('hidden');
+            if (syncQuickResyncBtn) syncQuickResyncBtn.classList.add('hidden');
 
             if (syncStatusBox) syncStatusBox.className = 'sync-status-box disconnected';
             if (syncStatusTitle) syncStatusTitle.textContent = 'Not Connected to Cloud';
@@ -259,122 +270,94 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function scheduleCloudPush() {
+    async function syncWithCloud(showFeedback = false) {
         const key = getSyncKey();
         if (!key) return;
 
-        clearTimeout(cloudPushTimeout);
-        cloudPushTimeout = setTimeout(() => {
-            pushCloudSync();
-        }, 800);
-    }
-
-    async function pushCloudSync() {
-        const key = getSyncKey();
-        if (!key) return;
-
-        const bookmarks = getBookmarks();
-        const progress = getAllProgress();
-
-        try {
-            await fetch('/api/sync/push', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    key: key,
-                    bookmarks: bookmarks,
-                    progress: progress
-                })
-            });
-        } catch (e) {
-            console.warn('Cloud sync push failed:', e);
-        }
-    }
-
-    async function pullAndMergeSync(showFeedback = false) {
-        const key = getSyncKey();
-        if (!key) return;
+        if (isSyncing) return;
+        isSyncing = true;
 
         if (showFeedback && syncSaveBtn) {
             syncSaveBtn.disabled = true;
             syncSaveText.textContent = 'Syncing...';
         }
+        if (syncQuickResyncBtn) {
+            syncQuickResyncBtn.classList.add('syncing');
+        }
+        if (syncModalBtn) {
+            syncModalBtn.classList.add('syncing');
+        }
+
+        const localBookmarks = getBookmarks();
+        const localProgress = getAllProgress();
 
         try {
-            const res = await fetch(`/api/sync/pull?key=${encodeURIComponent(key)}`);
+            const res = await fetch('/api/sync/push', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                keepalive: true,
+                body: JSON.stringify({
+                    key: key,
+                    bookmarks: localBookmarks,
+                    progress: localProgress
+                })
+            });
             const data = await res.json();
 
-            if (data.success && data.found && data.data) {
-                const cloudBookmarks = data.data.bookmarks || [];
-                const cloudProgress = data.data.progress || {};
+            if (res.ok && data.success && data.data) {
+                const mergedBookmarks = data.data.bookmarks || [];
+                const mergedProgress = data.data.progress || {};
 
-                // 1. Union bookmarks with local
-                const localBookmarks = getBookmarks();
-                const bmUrlMap = new Map();
-                localBookmarks.forEach(b => { if (b.url) bmUrlMap.set(b.url, b); });
-                cloudBookmarks.forEach(b => {
-                    if (b.url && !bmUrlMap.has(b.url)) {
-                        bmUrlMap.set(b.url, b);
-                    }
-                });
-                const mergedBookmarks = Array.from(bmUrlMap.values());
                 localStorage.setItem(LS_BOOKMARKS_KEY, JSON.stringify(mergedBookmarks));
+                localStorage.setItem(LS_PROGRESS_KEY, JSON.stringify(mergedProgress));
 
-                // 2. Union progress per series
-                const localProgress = getAllProgress();
-                for (const [sUrl, cProg] of Object.entries(cloudProgress)) {
-                    const lProg = localProgress[sUrl] || { downloaded_eps: [] };
-                    const unionSet = new Set([...(lProg.downloaded_eps || []), ...(cProg.downloaded_eps || [])]);
-
-                    const cTime = cProg.last_downloaded_at || 0;
-                    const lTime = lProg.timestamp || 0;
-                    const latestEp = cTime >= lTime ? (cProg.last_ep_num || lProg.last_ep_num) : (lProg.last_ep_num || cProg.last_ep_num);
-
-                    localProgress[sUrl] = {
-                        downloaded_eps: Array.from(unionSet),
-                        last_ep_num: latestEp,
-                        last_ep_title: lProg.last_ep_title || cProg.last_ep_title || '',
-                        last_ep_url: lProg.last_ep_url || cProg.last_ep_url || '',
-                        timestamp: Math.max(cTime, lTime)
-                    };
-                }
-                localStorage.setItem(LS_PROGRESS_KEY, JSON.stringify(localProgress));
-
-                // Push merged union back to server so cloud has full union
-                await pushCloudSync();
-
-                // Re-render
+                // Re-render UI everywhere
                 updateBookmarksCountBadge();
                 renderBookmarksTab();
                 updateSeriesBookmarkButton();
                 updateSeriesProgressBadge();
+                renderEpisodeGrid();
+                updateSyncUI();
 
                 if (showFeedback) {
-                    showToast(`Synced ${mergedBookmarks.length} bookmarks across devices!`);
+                    showToast(`✓ Synced ${mergedBookmarks.length} bookmarks & watch history!`);
                 }
-            } else if (data.success && !data.found) {
-                // Key is new: push current local state to initialize cloud vault
-                await pushCloudSync();
-                if (showFeedback) {
-                    showToast(`Cloud vault created for "${key}"!`);
-                }
+            } else if (showFeedback) {
+                showToast(data.error || 'Failed to sync with cloud.');
             }
         } catch (e) {
-            console.error('Pull sync error:', e);
+            console.warn('Sync with cloud failed:', e);
             if (showFeedback) {
-                showToast('Could not reach cloud sync server.');
+                showToast('Could not reach cloud sync server. Will retry automatically.');
             }
         } finally {
-            if (showFeedback && syncSaveBtn) {
+            isSyncing = false;
+            if (syncQuickResyncBtn) {
+                syncQuickResyncBtn.classList.remove('syncing');
+            }
+            if (syncModalBtn) {
+                syncModalBtn.classList.remove('syncing');
+            }
+            if (syncSaveBtn) {
                 syncSaveBtn.disabled = false;
-                syncSaveText.textContent = 'Sync Now';
+                syncSaveText.textContent = getSyncKey() ? '🔄 Re-Sync Now' : 'Connect & Sync Now';
             }
         }
     }
 
-    // Modal event listeners
+    // Modal & Quick-Sync event listeners
+    if (syncQuickResyncBtn) {
+        syncQuickResyncBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            syncWithCloud(true);
+        });
+    }
+
     if (syncModalBtn) {
-        syncModalBtn.addEventListener('click', () => {
+        syncModalBtn.addEventListener('click', (e) => {
+            if (e.target.closest('#sync-quick-resync-btn')) {
+                return;
+            }
             updateSyncUI();
             syncModal.classList.remove('hidden');
             if (!getSyncKey() && syncKeyInput) {
@@ -400,7 +383,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (syncGenerateBtn) {
         syncGenerateBtn.addEventListener('click', () => {
             const rand = Math.floor(100 + Math.random() * 900);
-            const words = ['donghua', 'anime', 'sync', 'stream', 'cloud', 'lucifer'];
+            const words = ['donghua', 'anime', 'sync', 'stream', 'cloud', 'lucifer', 'legend'];
             const word = words[Math.floor(Math.random() * words.length)];
             syncKeyInput.value = `${word}-${rand}`;
             syncKeyInput.focus();
@@ -417,16 +400,16 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             setSyncKey(entered);
-            await pullAndMergeSync(true);
+            await syncWithCloud(true);
             setTimeout(() => {
                 syncModal.classList.add('hidden');
-            }, 1000);
+            }, 800);
         });
     }
 
     if (syncDisconnectBtn) {
         syncDisconnectBtn.addEventListener('click', () => {
-            if (confirm('Disconnect this Sync Key? Your bookmarks will stay on this device, but new changes won\'t sync to other devices until you reconnect.')) {
+            if (confirm('Disconnect this Sync Key? Your bookmarks and watch history will stay on this device, but new changes won\'t sync to other devices until you reconnect.')) {
                 removeSyncKey();
                 showToast('Disconnected from cloud sync.');
                 syncModal.classList.add('hidden');
@@ -1110,6 +1093,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function openEpisodeActionModal(episode) {
         if (!episode || !episode.url) return;
+        currentModalEpisode = episode;
 
         // Show modal immediately so user sees responsiveness
         if (episodeModal) {
@@ -1148,7 +1132,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 modalSuccess.classList.remove('hidden');
 
-                // Mark episode as downloaded in individual history
+                // Mark episode as downloaded in individual history & auto-sync to cloud
                 if (currentSeriesData) {
                     setAnimeProgress(currentSeriesData.url, episode);
                     renderEpisodeGrid();
@@ -1162,6 +1146,25 @@ document.addEventListener('DOMContentLoaded', () => {
             modalErrorMsg.textContent = 'Network error while extracting video link. Please try opening on LuciferDonghua.';
             modalFailed.classList.remove('hidden');
         }
+    }
+
+    // Modal action click listeners to guarantee watched progress is recorded & synced
+    if (modalOpenOriginalBtn) {
+        modalOpenOriginalBtn.addEventListener('click', () => {
+            if (currentSeriesData && currentModalEpisode) {
+                setAnimeProgress(currentSeriesData.url, currentModalEpisode);
+                renderEpisodeGrid();
+            }
+        });
+    }
+
+    if (modalOpenStvBtn) {
+        modalOpenStvBtn.addEventListener('click', () => {
+            if (currentSeriesData && currentModalEpisode) {
+                setAnimeProgress(currentSeriesData.url, currentModalEpisode);
+                renderEpisodeGrid();
+            }
+        });
     }
 
     // Copy stream link inside modal
@@ -1280,6 +1283,7 @@ document.addEventListener('DOMContentLoaded', () => {
         showBatchStatus(`✓ Done! Opened SaveTheVideo tabs for requested range.`);
         batchExecuteBtn.disabled = false;
         renderEpisodeGrid();
+        syncWithCloud(false);
     });
 
     function showBatchStatus(msg, isError = false) {
@@ -1484,14 +1488,36 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // ----------------------------------------------------------------
-    // 11. INITIALIZATION
+    // 11. INITIALIZATION & AUTO RE-SYNC
     // ----------------------------------------------------------------
     updateBookmarksCountBadge();
     fetchWeeklySchedule(); // Auto-fetch Weekly Schedule by default on load
     updateSyncUI();
+
+    // Auto re-sync from cloud back to local device on fresh page load
     if (getSyncKey()) {
-        pullAndMergeSync(false); // Auto-sync on fresh page load
+        syncWithCloud(false);
     }
+
+    // Auto re-sync when returning to the tab / window focus
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && getSyncKey()) {
+            syncWithCloud(false);
+        }
+    });
+
+    window.addEventListener('focus', () => {
+        if (getSyncKey()) {
+            syncWithCloud(false);
+        }
+    });
+
+    // Mobile background flush on pagehide
+    window.addEventListener('pagehide', () => {
+        if (getSyncKey()) {
+            syncWithCloud(false);
+        }
+    });
 
     const existingBookmarks = getBookmarks();
     if (existingBookmarks.length > 0) {

@@ -617,11 +617,19 @@ class SyncPushRequest(BaseModel):
     progress: Optional[dict] = Field(default_factory=dict)
 
 
-def merge_sync_data(existing: dict, incoming_bookmarks: list, incoming_progress: dict) -> dict:
-    """Smart non-destructive merge of bookmarks and watch progress."""
-    now_ms = int(time.time() * 1000)
+def ep_sort_key(val):
+    match = re.search(r'\d+', str(val))
+    return (int(match.group()) if match else float('inf'), str(val))
 
-    # 1. Merge bookmarks by url
+
+def merge_sync_data(existing: dict, incoming_bookmarks: list, incoming_progress: dict) -> dict:
+    """Smart non-destructive bi-directional concatenation/merge of bookmarks and watch progress."""
+    now_ms = int(time.time() * 1000)
+    existing = existing or {}
+    incoming_bookmarks = incoming_bookmarks or []
+    incoming_progress = incoming_progress or {}
+
+    # 1. Merge bookmarks by url (preserving all unique bookmarks from both)
     bm_map = {}
     for bm in existing.get("bookmarks", []):
         url = bm.get("url")
@@ -631,34 +639,77 @@ def merge_sync_data(existing: dict, incoming_bookmarks: list, incoming_progress:
     for bm in incoming_bookmarks:
         url = bm.get("url")
         if url:
-            bm_map[url] = bm
+            if url in bm_map:
+                # Merge fields, preferring non-empty incoming fields
+                merged_item = {**bm_map[url]}
+                for k, v in bm.items():
+                    if v:
+                        merged_item[k] = v
+                bm_map[url] = merged_item
+            else:
+                bm_map[url] = bm
 
     merged_bookmarks = list(bm_map.values())
 
     # 2. Merge progress per series
-    prog_map = existing.get("progress", {}).copy()
+    prog_map = {}
+    # First, copy all existing cloud progress
+    for series_url, cur in existing.get("progress", {}).items():
+        if not series_url:
+            continue
+        cur_eps = {str(e).strip() for e in cur.get("downloaded_eps", []) if str(e).strip()}
+        cur_time = cur.get("timestamp") or cur.get("last_downloaded_at") or 0
+        prog_map[series_url] = {
+            "downloaded_eps": sorted(list(cur_eps), key=ep_sort_key),
+            "last_ep_num": str(cur.get("last_ep_num") or ""),
+            "last_ep_title": cur.get("last_ep_title") or "",
+            "last_ep_url": cur.get("last_ep_url") or "",
+            "last_downloaded_at": cur_time,
+            "timestamp": cur_time,
+        }
+
+    # Second, merge incoming progress from device
     for series_url, inc_data in incoming_progress.items():
+        if not series_url or not isinstance(inc_data, dict):
+            continue
+        inc_eps = {str(e).strip() for e in inc_data.get("downloaded_eps", []) if str(e).strip()}
+        inc_time = inc_data.get("timestamp") or inc_data.get("last_downloaded_at") or 0
+
         if series_url not in prog_map:
-            prog_map[series_url] = inc_data
+            best_time = inc_time or now_ms
+            prog_map[series_url] = {
+                "downloaded_eps": sorted(list(inc_eps), key=ep_sort_key),
+                "last_ep_num": str(inc_data.get("last_ep_num") or ""),
+                "last_ep_title": inc_data.get("last_ep_title") or "",
+                "last_ep_url": inc_data.get("last_ep_url") or "",
+                "last_downloaded_at": best_time,
+                "timestamp": best_time,
+            }
         else:
             cur = prog_map[series_url]
-            # Union of downloaded episode numbers
             cur_eps = set(cur.get("downloaded_eps", []))
-            inc_eps = set(inc_data.get("downloaded_eps", []))
-            all_eps = sorted(
-                list(cur_eps | inc_eps),
-                key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', str(x))]
-            )
+            all_eps = sorted(list(cur_eps | inc_eps), key=ep_sort_key)
 
-            # Latest episode & timestamp
-            cur_time = cur.get("last_downloaded_at", 0) or 0
-            inc_time = inc_data.get("last_downloaded_at", 0) or 0
-            latest_ep = inc_data.get("last_ep_num") if inc_time >= cur_time else cur.get("last_ep_num")
+            cur_time = cur.get("timestamp") or cur.get("last_downloaded_at") or 0
 
+            # Determine latest episode based on highest timestamp
+            if inc_time >= cur_time and inc_data.get("last_ep_num"):
+                latest_ep = str(inc_data.get("last_ep_num"))
+                latest_title = inc_data.get("last_ep_title") or cur.get("last_ep_title") or ""
+                latest_url = inc_data.get("last_ep_url") or cur.get("last_ep_url") or ""
+            else:
+                latest_ep = str(cur.get("last_ep_num") or inc_data.get("last_ep_num") or "")
+                latest_title = cur.get("last_ep_title") or inc_data.get("last_ep_title") or ""
+                latest_url = cur.get("last_ep_url") or inc_data.get("last_ep_url") or ""
+
+            best_time = max(cur_time, inc_time) or now_ms
             prog_map[series_url] = {
                 "downloaded_eps": all_eps,
-                "last_ep_num": latest_ep or cur.get("last_ep_num") or inc_data.get("last_ep_num"),
-                "last_downloaded_at": max(cur_time, inc_time) or now_ms,
+                "last_ep_num": latest_ep,
+                "last_ep_title": latest_title,
+                "last_ep_url": latest_url,
+                "last_downloaded_at": best_time,
+                "timestamp": best_time,
             }
 
     return {

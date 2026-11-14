@@ -1605,6 +1605,12 @@ body {
     gap: 10px;
 }
 
+.header-sync-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
 .header-sync-btn {
     display: inline-flex;
     align-items: center;
@@ -1637,6 +1643,39 @@ body {
 .header-sync-btn.connected:hover {
     background: rgba(16, 185, 129, 0.2);
     border-color: #10b981;
+}
+
+.sync-quick-resync-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-full);
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #34d399;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    padding: 0;
+}
+
+.sync-quick-resync-btn:hover {
+    background: rgba(16, 185, 129, 0.3);
+    border-color: #10b981;
+    color: #ffffff;
+    transform: rotate(45deg);
+}
+
+.header-sync-btn.syncing svg,
+.sync-quick-resync-btn.syncing svg,
+.sync-spinning svg {
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
 }
 
 .sync-indicator-dot {
