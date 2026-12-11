@@ -851,26 +851,70 @@ def extract_dailymotion_video_id(url: str) -> Optional[str]:
     return None
 
 
+_DM_TLS = threading.local()
+
+_DM_CORS_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://geo.dailymotion.com/",
+    "Origin": "https://geo.dailymotion.com",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+}
+
+_DM_REFERER_ONLY_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://geo.dailymotion.com/",
+}
+
+_DM_APP_HEADERS = {
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _create_dm_session(cookies: Optional[dict] = None):
+    """Creates a Chrome 124 impersonated session for Dailymotion with optional DM_PROXY & seed cookies."""
+    proxy = (os.environ.get("DM_PROXY") or "").strip() or None
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    sess = requests.Session(impersonate="chrome124", proxies=proxies)
+    if cookies:
+        for k, v in cookies.items():
+            sess.cookies.set(k, v, domain=".dailymotion.com")
+    return sess
+
+
 def _dm_request_with_retry(url: str, tries: int = 4, timeout: int = 25, binary: bool = False):
     """Fetches a Dailymotion API/CDN resource using Chrome 124 TLS impersonation with retries."""
-    headers = {
-        "Referer": "https://geo.dailymotion.com/",
-        "Origin": "https://geo.dailymotion.com",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+    headers = getattr(_DM_TLS, "headers", None) or _DM_CORS_HEADERS
+    sess = getattr(_DM_TLS, "session", None)
+    proxy = (os.environ.get("DM_PROXY") or "").strip() or None
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+
     last_err = None
+    last_status = None
     for attempt in range(tries):
         try:
-            resp = requests.get(
-                url,
-                impersonate="chrome124",
-                timeout=timeout,
-                headers=headers,
-            )
+            if sess is not None:
+                resp = sess.get(url, timeout=timeout, headers=headers)
+            else:
+                resp = requests.get(
+                    url,
+                    impersonate="chrome124",
+                    timeout=timeout,
+                    headers=headers,
+                    proxies=proxies,
+                )
+            last_status = resp.status_code
             resp.raise_for_status()
             return resp.content if binary else resp.text
         except Exception as e:
             last_err = e
+            # Do not retry multiple times on hard HTTP 403/404 within a single header mode
+            if last_status in (403, 404):
+                break
             if attempt < tries - 1:
                 time.sleep(0.4 * (attempt + 1))
     raise RuntimeError(f"Failed fetching Dailymotion resource: {last_err}")
@@ -1022,7 +1066,19 @@ def select_default_audio_track(audio_tracks: list, preferred_group_id: Optional[
     return defaults[0] if defaults else audio_tracks[0]
 
 
-def inspect_dailymotion_url(url: str) -> dict:
+def _extract_player_config_stream(embed_html: str) -> Optional[str]:
+    """Extracts criticalMetadata.stream.url from geo.dailymotion.com __PLAYER_CONFIG__."""
+    m = re.search(r"window\.__PLAYER_CONFIG__\s*=\s*(\{.*\})", embed_html or "")
+    if not m:
+        return None
+    try:
+        cfg, _ = json.JSONDecoder().raw_decode(m.group(1))
+        return ((cfg.get("criticalMetadata") or {}).get("stream") or {}).get("url")
+    except Exception:
+        return None
+
+
+def inspect_dailymotion_url(url: str, include_session_state: bool = False) -> dict:
     """Inspects a Dailymotion URL, resolves available formats, and applies 720 > 808 preference."""
     video_id = extract_dailymotion_video_id(url)
     if not video_id:
@@ -1031,85 +1087,202 @@ def inspect_dailymotion_url(url: str) -> dict:
             "error": "Could not extract a valid Dailymotion video ID from this URL.",
         }
 
-    meta_url = (
-        f"https://www.dailymotion.com/player/metadata/video/{quote(video_id)}"
-        f"?embedder=https://luciferdonghua.in/&integration=inline"
-    )
+    sess = _create_dm_session()
+    prev_sess = getattr(_DM_TLS, "session", None)
+    prev_headers = getattr(_DM_TLS, "headers", None)
+    _DM_TLS.session = sess
+    _DM_TLS.headers = _DM_CORS_HEADERS
+    winning_headers = _DM_CORS_HEADERS
+
     try:
-        meta_text = _dm_request_with_retry(meta_url, tries=3, timeout=20, binary=False)
-        meta = json.loads(meta_text)
-    except Exception as e:
-        return {
-            "success": False,
-            "error": f"Failed to fetch Dailymotion metadata: {str(e)}",
-        }
-
-    if isinstance(meta, dict) and meta.get("error"):
-        err_msg = meta["error"].get("message") if isinstance(meta["error"], dict) else str(meta["error"])
-        return {"success": False, "error": f"Dailymotion error: {err_msg}"}
-
-    title = meta.get("title") or f"Dailymotion_{video_id}"
-    duration = meta.get("duration") or 0
-    qualities = meta.get("qualities") or {}
-
-    variants = []
-    audio_tracks = []
-    master_url = None
-
-    auto_list = qualities.get("auto") or []
-    if auto_list and isinstance(auto_list, list) and auto_list[0].get("url"):
-        master_url = auto_list[0]["url"]
+        meta_url = (
+            f"https://www.dailymotion.com/player/metadata/video/{quote(video_id)}"
+            f"?embedder=https://luciferdonghua.in/&integration=inline"
+        )
         try:
-            master_text = _dm_request_with_retry(master_url, tries=3, timeout=20, binary=False)
-            parsed = parse_dailymotion_master_m3u8(master_text, master_url)
-            variants = parsed["video_variants"]
-            audio_tracks = parsed["audio_tracks"]
+            meta_text = _dm_request_with_retry(meta_url, tries=3, timeout=20, binary=False)
+            meta = json.loads(meta_text)
         except Exception as e:
-            return {"success": False, "error": f"Failed to load Dailymotion HLS manifest: {str(e)}"}
+            return {
+                "success": False,
+                "error": f"Failed to fetch Dailymotion metadata: {str(e)}",
+            }
 
-    # Progressive fallback if no HLS auto manifest variants were found
-    if not variants:
-        for q_key, q_items in qualities.items():
-            if q_key == "auto" or not isinstance(q_items, list):
-                continue
-            for item in q_items:
-                if item.get("url"):
-                    h = int(q_key) if str(q_key).isdigit() else 0
-                    variants.append({
-                        "index": len(variants),
-                        "width": 0,
-                        "height": h,
-                        "resolution": f"{h}p" if h else q_key,
-                        "name": str(q_key),
-                        "bandwidth": 0,
-                        "kbps": 0,
-                        "codecs": item.get("type", "video/mp4"),
-                        "codec_label": "MP4",
-                        "audio_group": "",
-                        "uri": item["url"],
-                        "kind": "progressive",
-                        "label": f"{q_key}p (Direct MP4)",
-                    })
+        if isinstance(meta, dict) and meta.get("error"):
+            err_msg = meta["error"].get("message") if isinstance(meta["error"], dict) else str(meta["error"])
+            return {"success": False, "error": f"Dailymotion error: {err_msg}"}
 
-    if not variants:
-        return {"success": False, "error": "No downloadable video streams were exposed by Dailymotion."}
+        title = meta.get("title") or f"Dailymotion_{video_id}"
+        duration = meta.get("duration") or 0
+        qualities = meta.get("qualities") or {}
 
-    preferred, reason = select_preferred_dailymotion_variant(variants)
-    default_audio = select_default_audio_track(audio_tracks, preferred.get("audio_group") if preferred else None)
+        variants = []
+        audio_tracks = []
+        last_manifest_err = None
 
-    return {
-        "success": True,
-        "video_id": video_id,
-        "title": title,
-        "duration": duration,
-        "selected_index": preferred["index"] if preferred else 0,
-        "selection_reason": reason,
-        "selected_format": preferred,
-        "default_audio": default_audio,
-        "audio_tracks": audio_tracks,
-        "formats": variants,
-        "ffmpeg_available": get_ffmpeg_exe() is not None,
-    }
+        auto_list = qualities.get("auto") or []
+        primary_master_url = auto_list[0].get("url") if (auto_list and isinstance(auto_list, list)) else None
+
+        # Fast-path primary manifest attempt
+        if primary_master_url:
+            try:
+                master_text = _dm_request_with_retry(primary_master_url, tries=3, timeout=20, binary=False)
+                parsed = parse_dailymotion_master_m3u8(master_text, primary_master_url)
+                variants = parsed["video_variants"]
+                audio_tracks = parsed["audio_tracks"]
+            except Exception as e:
+                last_manifest_err = str(e)
+
+        # Multi-strategy recovery if primary manifest failed (e.g. HTTP 403 due to missing session cookies or headers)
+        if not variants and last_manifest_err:
+            # Strategy A: Retrying primary URL without Origin header
+            _DM_TLS.headers = _DM_REFERER_ONLY_HEADERS
+            try:
+                master_text = _dm_request_with_retry(primary_master_url, tries=2, timeout=20, binary=False)
+                parsed = parse_dailymotion_master_m3u8(master_text, primary_master_url)
+                if parsed["video_variants"]:
+                    variants = parsed["video_variants"]
+                    audio_tracks = parsed["audio_tracks"]
+                    winning_headers = _DM_REFERER_ONLY_HEADERS
+            except Exception as e:
+                last_manifest_err = str(e)
+
+        if not variants and last_manifest_err:
+            # Strategy B: Warm up geo.dailymotion.com embed session (ts/v1st cookies) + __PLAYER_CONFIG__ & dmTs/dmV1st metadata
+            embed_page_url = url.strip() if "/player/" in url else f"https://geo.dailymotion.com/player.html?video={quote(video_id)}"
+            try:
+                _DM_TLS.headers = {
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "Referer": "https://luciferdonghua.in/",
+                    "Sec-Fetch-Dest": "iframe",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "cross-site",
+                }
+                embed_html = _dm_request_with_retry(embed_page_url, tries=2, timeout=20, binary=False)
+                cookies_dict = sess.cookies.get_dict()
+                candidate_urls = []
+
+                cfg_stream = _extract_player_config_stream(embed_html)
+                if cfg_stream:
+                    candidate_urls.append(cfg_stream)
+
+                dm_ts = cookies_dict.get("ts")
+                dm_v1st = cookies_dict.get("v1st")
+                if dm_ts and dm_v1st:
+                    seeded_meta_url = (
+                        f"https://www.dailymotion.com/player/metadata/video/{quote(video_id)}"
+                        f"?embedder=https://luciferdonghua.in/&integration=inline"
+                        f"&dmTs={quote(str(dm_ts))}&dmV1st={quote(str(dm_v1st))}"
+                    )
+                    _DM_TLS.headers = _DM_CORS_HEADERS
+                    seeded_meta = json.loads(_dm_request_with_retry(seeded_meta_url, tries=2, timeout=20, binary=False))
+                    s_auto = (seeded_meta.get("qualities") or {}).get("auto") or []
+                    if s_auto and isinstance(s_auto, list) and s_auto[0].get("url"):
+                        candidate_urls.append(s_auto[0]["url"])
+
+                for cand_url in candidate_urls:
+                    for hdr_mode in (_DM_CORS_HEADERS, _DM_REFERER_ONLY_HEADERS):
+                        _DM_TLS.headers = hdr_mode
+                        try:
+                            m_text = _dm_request_with_retry(cand_url, tries=1, timeout=20, binary=False)
+                            parsed = parse_dailymotion_master_m3u8(m_text, cand_url)
+                            if parsed["video_variants"]:
+                                variants = parsed["video_variants"]
+                                audio_tracks = parsed["audio_tracks"]
+                                winning_headers = hdr_mode
+                                break
+                        except Exception as e:
+                            last_manifest_err = str(e)
+                    if variants:
+                        break
+            except Exception as e:
+                last_manifest_err = str(e)
+
+        if not variants and last_manifest_err:
+            # Strategy C: Mobile app client endpoint (app=com.dailymotion.neon) with clean non-Origin headers
+            try:
+                app_sess = _create_dm_session()
+                _DM_TLS.session = app_sess
+                _DM_TLS.headers = _DM_APP_HEADERS
+                neon_meta_url = f"https://www.dailymotion.com/player/metadata/video/{quote(video_id)}?app=com.dailymotion.neon"
+                neon_meta = json.loads(_dm_request_with_retry(neon_meta_url, tries=2, timeout=20, binary=False))
+                n_auto = (neon_meta.get("qualities") or {}).get("auto") or []
+                if n_auto and isinstance(n_auto, list) and n_auto[0].get("url"):
+                    n_url = n_auto[0]["url"]
+                    m_text = _dm_request_with_retry(n_url, tries=2, timeout=20, binary=False)
+                    parsed = parse_dailymotion_master_m3u8(m_text, n_url)
+                    if parsed["video_variants"]:
+                        variants = parsed["video_variants"]
+                        audio_tracks = parsed["audio_tracks"]
+                        sess = app_sess
+                        winning_headers = _DM_APP_HEADERS
+            except Exception as e:
+                last_manifest_err = str(e)
+
+        # Progressive fallback if no HLS auto manifest variants were found
+        if not variants:
+            for q_key, q_items in qualities.items():
+                if q_key == "auto" or not isinstance(q_items, list):
+                    continue
+                for item in q_items:
+                    if item.get("url"):
+                        h = int(q_key) if str(q_key).isdigit() else 0
+                        variants.append({
+                            "index": len(variants),
+                            "width": 0,
+                            "height": h,
+                            "resolution": f"{h}p" if h else q_key,
+                            "name": str(q_key),
+                            "bandwidth": 0,
+                            "kbps": 0,
+                            "codecs": item.get("type", "video/mp4"),
+                            "codec_label": "MP4",
+                            "audio_group": "",
+                            "uri": item["url"],
+                            "kind": "progressive",
+                            "label": f"{q_key}p (Direct MP4)",
+                        })
+
+        if not variants and last_manifest_err:
+            is_403 = "403" in str(last_manifest_err)
+            if is_403:
+                return {
+                    "success": False,
+                    "blocked_by_cdn": True,
+                    "error": (
+                        "Dailymotion CDN returned HTTP 403 for this cloud server IP. "
+                        "Use 'Open in SaveTheVideo' below on the hosted site, or run TheAnimeLink locally on your PC to use direct MP4 merge."
+                    ),
+                }
+            return {"success": False, "error": f"Failed to load Dailymotion HLS manifest: {last_manifest_err}"}
+
+        if not variants:
+            return {"success": False, "error": "No downloadable video streams were exposed by Dailymotion."}
+
+        preferred, reason = select_preferred_dailymotion_variant(variants)
+        default_audio = select_default_audio_track(audio_tracks, preferred.get("audio_group") if preferred else None)
+
+        result = {
+            "success": True,
+            "video_id": video_id,
+            "title": title,
+            "duration": duration,
+            "selected_index": preferred["index"] if preferred else 0,
+            "selection_reason": reason,
+            "selected_format": preferred,
+            "default_audio": default_audio,
+            "audio_tracks": audio_tracks,
+            "formats": variants,
+            "ffmpeg_available": get_ffmpeg_exe() is not None,
+        }
+        if include_session_state:
+            result["_session_cookies"] = sess.cookies.get_dict()
+            result["_winning_headers"] = winning_headers
+        return result
+    finally:
+        _DM_TLS.session = prev_sess
+        _DM_TLS.headers = prev_headers
 
 
 def _cleanup_expired_dm_jobs():
@@ -1162,6 +1335,8 @@ def _download_hls_track(
     dest_path: str,
     job_id: str,
     on_segment_done,
+    seed_cookies: Optional[dict] = None,
+    headers: Optional[dict] = None,
 ) -> int:
     """Downloads an HLS track (init + segments) using bounded concurrency and writes sequentially to disk."""
     pl_text = _dm_request_with_retry(playlist_url, tries=4, timeout=25, binary=False)
@@ -1179,10 +1354,16 @@ def _download_hls_track(
     total_bytes = 0
     seg_dir = f"{dest_path}_parts"
     os.makedirs(seg_dir, exist_ok=True)
+    worker_tls = threading.local()
 
     def fetch_slot(slot_idx: int, uri: str) -> int:
         if _is_dm_job_cancelled(job_id):
             raise RuntimeError("Download cancelled by user.")
+        # Each worker thread keeps its own curl_cffi Session seeded with inspect cookies
+        if not getattr(worker_tls, "session", None):
+            worker_tls.session = _create_dm_session(seed_cookies)
+        _DM_TLS.session = worker_tls.session
+        _DM_TLS.headers = headers or _DM_CORS_HEADERS
         data = _dm_request_with_retry(uri, tries=4, timeout=35, binary=True)
         part_path = os.path.join(seg_dir, f"{slot_idx:06d}.part")
         with open(part_path, "wb") as pf:
@@ -1222,9 +1403,18 @@ def _run_dailymotion_download_job(
     _update_dm_job(job_id, temp_dir=temp_dir, status="inspecting", stage="Inspecting Dailymotion streams...", progress=2)
 
     try:
-        info = inspect_dailymotion_url(url)
+        try:
+            info = inspect_dailymotion_url(url, include_session_state=True)
+        except TypeError:
+            # Compatibility if inspect_dailymotion_url is patched in unit tests without kwargs
+            info = inspect_dailymotion_url(url)
         if not info.get("success"):
             raise RuntimeError(info.get("error") or "Failed to inspect Dailymotion video.")
+
+        seed_cookies = info.get("_session_cookies") or {}
+        win_headers = info.get("_winning_headers") or _DM_CORS_HEADERS
+        _DM_TLS.session = _create_dm_session(seed_cookies)
+        _DM_TLS.headers = win_headers
 
         if _is_dm_job_cancelled(job_id):
             raise RuntimeError("Download cancelled by user.")
@@ -1303,12 +1493,12 @@ def _run_dailymotion_download_job(
             )
 
         video_track_path = os.path.join(temp_dir, "video_track.mp4")
-        _download_hls_track(chosen["uri"], video_track_path, job_id, on_part)
+        _download_hls_track(chosen["uri"], video_track_path, job_id, on_part, seed_cookies=seed_cookies, headers=win_headers)
 
         audio_track_path = None
         if audio_track and audio_track.get("uri"):
             audio_track_path = os.path.join(temp_dir, "audio_track.mp4")
-            _download_hls_track(audio_track["uri"], audio_track_path, job_id, on_part)
+            _download_hls_track(audio_track["uri"], audio_track_path, job_id, on_part, seed_cookies=seed_cookies, headers=win_headers)
 
         if _is_dm_job_cancelled(job_id):
             raise RuntimeError("Download cancelled by user.")
@@ -1357,6 +1547,9 @@ def _run_dailymotion_download_job(
             error=str(exc),
             finished_at=time.time(),
         )
+    finally:
+        _DM_TLS.session = None
+        _DM_TLS.headers = None
 
 
 @app.post("/api/dailymotion/inspect")

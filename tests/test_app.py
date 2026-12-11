@@ -42,7 +42,7 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         self.assertIn("modal-dm-auto-box", index_res.text)
         self.assertIn("modal-dm-download-btn", index_res.text)
         self.assertIn("batch-mode-select", index_res.text)
-        self.assertIn("v=2.6.0", index_res.text)
+        self.assertIn("v=2.7.0", index_res.text)
 
         css_res = client.get("/static/style.css")
         self.assertEqual(css_res.status_code, 200)
@@ -864,6 +864,81 @@ https://cdn.example/av1_808.m3u8
             file_res = client.get(f"/api/dailymotion/file/{job_id}")
             self.assertEqual(file_res.status_code, 200)
             self.assertGreater(len(file_res.content), 100)
+
+    @patch("app._dm_request_with_retry")
+    def test_dailymotion_403_recovery_strategies(self, mock_dm_req):
+        """Verify 403 on primary cdndirector URL falls back to no-Origin / geo __PLAYER_CONFIG__ / app=neon."""
+        import json
+
+        meta_json = json.dumps({
+            "title": "Fallback Test",
+            "duration": 900,
+            "qualities": {"auto": [{"type": "application/x-mpegURL", "url": "https://cdndirector.dailymotion.com/primary.m3u8"}]},
+        })
+        neon_meta_json = json.dumps({
+            "title": "Fallback Test",
+            "duration": 900,
+            "qualities": {"auto": [{"type": "application/x-mpegURL", "url": "https://cdndirector.dailymotion.com/neon.m3u8"}]},
+        })
+        neon_master = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="0_aac_q2",NAME="(original)",DEFAULT=YES,URI="https://cdn.example/a.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="mp4a.40.2,avc1.64001f",RESOLUTION=1280x720,NAME="720",AUDIO="0_aac_q2"
+https://cdn.example/v720.m3u8
+"""
+
+        def side_effect(url, tries=4, timeout=25, binary=False):
+            if "embedder=" in url:
+                return meta_json
+            if "primary.m3u8" in url:
+                raise RuntimeError("Failed fetching Dailymotion resource: HTTP Error 403:")
+            if "geo.dailymotion.com/player" in url:
+                return "<html>no config</html>"
+            if "app=com.dailymotion.neon" in url:
+                return neon_meta_json
+            if "neon.m3u8" in url:
+                return neon_master
+            raise AssertionError(f"Unexpected call: {url}")
+
+        mock_dm_req.side_effect = side_effect
+        res = client.post(
+            "/api/dailymotion/inspect",
+            json={"url": "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"},
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["selected_format"]["height"], 720)
+        self.assertEqual(data["selected_format"]["kbps"], 1800)
+
+    @patch("app._dm_request_with_retry")
+    def test_dailymotion_403_all_strategies_blocked_returns_helpful_message(self, mock_dm_req):
+        """Verify if every Dailymotion manifest endpoint returns HTTP 403, blocked_by_cdn=True and actionable guidance."""
+        import json
+
+        meta_json = json.dumps({
+            "title": "Blocked Test",
+            "duration": 900,
+            "qualities": {"auto": [{"type": "application/x-mpegURL", "url": "https://cdndirector.dailymotion.com/primary.m3u8"}]},
+        })
+
+        def side_effect(url, tries=4, timeout=25, binary=False):
+            if "player/metadata/video" in url:
+                return meta_json
+            if "geo.dailymotion.com/player" in url:
+                return "<html></html>"
+            raise RuntimeError("Failed fetching Dailymotion resource: HTTP Error 403:")
+
+        mock_dm_req.side_effect = side_effect
+        res = client.post(
+            "/api/dailymotion/inspect",
+            json={"url": "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"},
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertFalse(data["success"])
+        self.assertTrue(data.get("blocked_by_cdn"))
+        self.assertIn("403", data["error"])
+        self.assertIn("SaveTheVideo", data["error"])
 
 
 if __name__ == "__main__":

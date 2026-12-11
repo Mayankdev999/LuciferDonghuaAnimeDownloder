@@ -1269,6 +1269,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     modalDmStatusMsg.className = 'dm-status-msg error';
                     modalDmStatusMsg.textContent = info.error || 'Could not inspect Dailymotion qualities automatically.';
                 }
+                if (info.blocked_by_cdn && modalOpenStvBtn) {
+                    modalOpenStvBtn.className = 'submit-btn full-width';
+                }
+                if (modalDmDownloadText) {
+                    modalDmDownloadText.textContent = info.blocked_by_cdn ? 'Retry Direct MP4' : 'Download Merged MP4';
+                }
                 return;
             }
 
