@@ -11,6 +11,10 @@ from app import (
     app,
     is_dailymotion_link,
     extract_dailymotion_fallback,
+    extract_dailymotion_video_id,
+    parse_dailymotion_master_m3u8,
+    select_preferred_dailymotion_variant,
+    select_default_audio_track,
     extract_video_links,
     search_donghua,
     get_series_details,
@@ -33,16 +37,25 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
 
     def test_static_assets_serving(self):
         """Verify static CSS and JS are served properly."""
+        index_res = client.get("/")
+        self.assertEqual(index_res.status_code, 200)
+        self.assertIn("modal-dm-auto-box", index_res.text)
+        self.assertIn("modal-dm-download-btn", index_res.text)
+        self.assertIn("batch-mode-select", index_res.text)
+        self.assertIn("v=2.6.0", index_res.text)
+
         css_res = client.get("/static/style.css")
         self.assertEqual(css_res.status_code, 200)
         self.assertIn("--bg-base", css_res.text)
         self.assertIn(".ep-btn.today-episode", css_res.text)
+        self.assertIn(".dm-auto-box", css_res.text)
 
         js_res = client.get("/static/script.js")
         self.assertEqual(js_res.status_code, 200)
         self.assertIn("theanimelink_bookmarks", js_res.text)
         self.assertIn("isEpisodeReleasedToday", js_res.text)
         self.assertIn("syncWithCloud", js_res.text)
+        self.assertIn("runDailymotionDownloadJob", js_res.text)
 
     def test_extract_dailymotion_fallback_regex(self):
         """Verify regex extraction of quoted Dailymotion URLs, bad link filtering, and prioritization."""
@@ -576,6 +589,281 @@ class TestTheAnimeLinkExtractor(unittest.TestCase):
         # Push with 1-char key
         res2 = client.post("/api/sync/push", json={"key": "x", "bookmarks": [], "progress": {}})
         self.assertEqual(res2.status_code, 422)  # Pydantic validation min_length=2
+
+    def test_extract_dailymotion_video_id_variants(self):
+        """Verify extracting Dailymotion IDs across geo player, embed, watch, and dai.ly URLs."""
+        self.assertEqual(
+            extract_dailymotion_video_id("https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"),
+            "k7DhLBB5XnbJ3eNd8YK",
+        )
+        self.assertEqual(
+            extract_dailymotion_video_id("https://www.dailymotion.com/embed/video/xc0xugu?autoplay=1"),
+            "xc0xugu",
+        )
+        self.assertEqual(
+            extract_dailymotion_video_id("https://www.dailymotion.com/video/x8abcde"),
+            "x8abcde",
+        )
+        self.assertEqual(
+            extract_dailymotion_video_id("https://dai.ly/x9xyz12"),
+            "x9xyz12",
+        )
+        self.assertIsNone(extract_dailymotion_video_id("https://example.com/watch?v=123"))
+
+    def test_extract_video_links_direct_dailymotion_url(self):
+        """Passing a Dailymotion URL directly into /api/extract recognizes it as direct_dailymotion."""
+        dm_url = "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"
+        res = client.post("/api/extract", json={"url": dm_url})
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["source"], "direct_dailymotion")
+        self.assertEqual(data["links"], [dm_url])
+
+    def test_dailymotion_variant_selection_720_over_808_and_lowest_kbps(self):
+        """Verify strict priority: 720 (lowest kbps) > 808 (lowest kbps), and default audio."""
+        # Case A: Both 720p and 808p exist -> must pick 720p lowest kbps!
+        manifest_both = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="0_aac_q2",NAME="(original)",AUTOSELECT=YES,DEFAULT=YES,URI="https://cdn.example/audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=6221600,CODECS="mp4a.40.2,avc1.640028",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/v_808_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3191600,CODECS="mp4a.40.2,av01.0.08M.08",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/v_808_av1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="mp4a.40.2,avc1.64001f",RESOLUTION=1280x720,NAME="720",AUDIO="0_aac_q2"
+https://cdn.example/v_720_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1350000,CODECS="mp4a.40.2,av01.0.05M.08",RESOLUTION=1280x720,NAME="720",AUDIO="0_aac_q2"
+https://cdn.example/v_720_av1.m3u8
+"""
+        parsed_a = parse_dailymotion_master_m3u8(manifest_both, "https://cdn.example/master.m3u8")
+        chosen_a, _ = select_preferred_dailymotion_variant(parsed_a["video_variants"])
+        self.assertEqual(chosen_a["height"], 720)
+        self.assertEqual(chosen_a["kbps"], 1350)
+        self.assertIn("v_720_av1.m3u8", chosen_a["uri"])
+
+        audio_a = select_default_audio_track(parsed_a["audio_tracks"], chosen_a["audio_group"])
+        self.assertIsNotNone(audio_a)
+        self.assertTrue(audio_a["default"])
+
+        # Case B: Ultrawide donghua (no 720 height, only 536 & two 808s) -> must pick 808 lowest kbps!
+        manifest_ultrawide = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="0_aac_q2",NAME="(original)",AUTOSELECT=YES,DEFAULT=YES,URI="https://cdn.example/audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2149280,CODECS="mp4a.40.2,avc1.64001f",RESOLUTION=1280x536,NAME="720",AUDIO="0_aac_q2"
+https://cdn.example/v_536_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6221600,CODECS="mp4a.40.2,avc1.640028",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/v_808_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3191600,CODECS="mp4a.40.2,av01.0.08M.08",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/v_808_av1.m3u8
+"""
+        parsed_b = parse_dailymotion_master_m3u8(manifest_ultrawide, "https://cdn.example/master.m3u8")
+        chosen_b, reason_b = select_preferred_dailymotion_variant(parsed_b["video_variants"])
+        self.assertEqual(chosen_b["height"], 808)
+        self.assertEqual(chosen_b["kbps"], 3192)
+        self.assertIn("808p", reason_b)
+
+        # Case C: Standard 16:9 (only 720 & 1080, no 808) -> must pick 720 lowest kbps!
+        manifest_standard = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,CODECS="mp4a.40.2,avc1.640028",RESOLUTION=1920x1080,NAME="1080"
+https://cdn.example/v_1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2200000,CODECS="mp4a.40.2,avc1.64001f",RESOLUTION=1280x720,NAME="720"
+https://cdn.example/v_720_high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="mp4a.40.2,av01.0.05M.08",RESOLUTION=1280x720,NAME="720"
+https://cdn.example/v_720_low.m3u8
+"""
+        parsed_c = parse_dailymotion_master_m3u8(manifest_standard, "https://cdn.example/master.m3u8")
+        chosen_c, _ = select_preferred_dailymotion_variant(parsed_c["video_variants"])
+        self.assertEqual(chosen_c["height"], 720)
+        self.assertEqual(chosen_c["kbps"], 1200)
+
+    @patch("app._dm_request_with_retry")
+    def test_dailymotion_inspect_endpoint_mocked(self, mock_dm_req):
+        """Verify POST /api/dailymotion/inspect parses metadata + HLS and auto-selects 808p lowest kbps."""
+        import json
+
+        fake_meta = json.dumps({
+            "title": "Test Donghua Ep 1",
+            "duration": 1200,
+            "qualities": {
+                "auto": [{"type": "application/x-mpegURL", "url": "https://cdn.example/master.m3u8"}]
+            },
+        })
+        fake_master = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="0_aac_q2",NAME="(original)",AUTOSELECT=YES,DEFAULT=YES,URI="https://cdn.example/aac_q2.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=6221600,CODECS="mp4a.40.2,avc1.640028",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/h264_808.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3191600,CODECS="mp4a.40.2,av01.0.08M.08",RESOLUTION=1920x808,NAME="1080",AUDIO="0_aac_q2"
+https://cdn.example/av1_808.m3u8
+"""
+        mock_dm_req.side_effect = [fake_meta, fake_master]
+
+        res = client.post(
+            "/api/dailymotion/inspect",
+            json={"url": "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"},
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["title"], "Test Donghua Ep 1")
+        self.assertEqual(data["selected_index"], 1)
+        self.assertEqual(data["selected_format"]["height"], 808)
+        self.assertEqual(data["selected_format"]["kbps"], 3192)
+        self.assertEqual(data["default_audio"]["group_id"], "0_aac_q2")
+
+    @patch("app.inspect_dailymotion_url")
+    @patch("app._dm_request_with_retry")
+    def test_dailymotion_download_job_pipeline_mocked(self, mock_dm_req, mock_inspect):
+        """Verify POST /api/dailymotion/download -> /status -> /file serves merged MP4 attachment."""
+        import time
+
+        mock_inspect.return_value = {
+            "success": True,
+            "video_id": "k7DhLBB5XnbJ3eNd8YK",
+            "title": "Demo Episode",
+            "selected_index": 0,
+            "selection_reason": "Matched 720p (lowest kbps)",
+            "selected_format": {
+                "index": 0,
+                "label": "720p • 1500 kbps (AV1)",
+                "audio_group": "",
+                "kind": "progressive",
+                "uri": "https://cdn.example/demo.mp4",
+            },
+            "audio_tracks": [],
+            "formats": [
+                {
+                    "index": 0,
+                    "label": "720p • 1500 kbps (AV1)",
+                    "audio_group": "",
+                    "kind": "progressive",
+                    "uri": "https://cdn.example/demo.mp4",
+                }
+            ],
+        }
+        mock_dm_req.return_value = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+        start_res = client.post(
+            "/api/dailymotion/download",
+            json={
+                "url": "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK",
+                "filename": "BTTH - Ep 219",
+            },
+        )
+        self.assertEqual(start_res.status_code, 200)
+        start_data = start_res.json()
+        self.assertTrue(start_data["success"])
+        job_id = start_data["job_id"]
+
+        # Poll briefly for background thread completion
+        status_data = {}
+        for _ in range(30):
+            st_res = client.get(f"/api/dailymotion/status/{job_id}")
+            self.assertEqual(st_res.status_code, 200)
+            status_data = st_res.json()
+            if status_data.get("status") in ("ready", "error"):
+                break
+            time.sleep(0.05)
+
+        self.assertEqual(status_data.get("status"), "ready")
+        self.assertEqual(status_data.get("filename"), "BTTH - Ep 219.mp4")
+
+        file_res = client.get(f"/api/dailymotion/file/{job_id}")
+        self.assertEqual(file_res.status_code, 200)
+        self.assertEqual(file_res.headers.get("content-type"), "video/mp4")
+        cd = file_res.headers.get("content-disposition", "")
+        self.assertTrue("BTTH - Ep 219.mp4" in cd or "BTTH%20-%20Ep%20219.mp4" in cd)
+        self.assertIn(b"ftypmp42", file_res.content)
+
+    def test_dailymotion_hls_ffmpeg_merge_real_remux(self):
+        """Verify HLS fMP4 track download + FFmpeg stream-copy muxing pipeline end-to-end."""
+        import subprocess
+        import tempfile
+        import time
+        from app import get_ffmpeg_exe
+
+        ffmpeg_exe = get_ffmpeg_exe()
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg not installed in test environment")
+
+        # Generate tiny valid 1-second video fMP4 and audio fMP4 segments using ffmpeg lavfi
+        with tempfile.TemporaryDirectory() as tmpd:
+            vid_mp4 = os.path.join(tmpd, "v.mp4")
+            aud_mp4 = os.path.join(tmpd, "a.mp4")
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1", "-c:v", "libx264", "-movflags", "frag_keyframe+empty_moov+default_base_moof", vid_mp4],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [ffmpeg_exe, "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", aud_mp4],
+                check=True,
+                capture_output=True,
+            )
+            with open(vid_mp4, "rb") as vf:
+                vid_bytes = vf.read()
+            with open(aud_mp4, "rb") as af:
+                aud_bytes = af.read()
+
+        fake_v_pl = "#EXTM3U\n#EXTINF:1.0,\nseg0.m4s\n"
+        fake_a_pl = "#EXTM3U\n#EXTINF:1.0,\naseg0.m4s\n"
+
+        def fake_fetch(url, tries=4, timeout=25, binary=False):
+            if "video.m3u8" in url:
+                return fake_v_pl
+            if "audio.m3u8" in url:
+                return fake_a_pl
+            if "seg0.m4s" in url and "aseg0" not in url:
+                return vid_bytes
+            if "aseg0.m4s" in url:
+                return aud_bytes
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        mock_inspect_data = {
+            "success": True,
+            "video_id": "k7DhLBB5XnbJ3eNd8YK",
+            "title": "Mux Test",
+            "selected_index": 0,
+            "selection_reason": "Matched 720p (lowest kbps)",
+            "selected_format": {
+                "index": 0,
+                "label": "720p • 1200 kbps (H.264)",
+                "audio_group": "0_aac",
+                "kind": "hls",
+                "uri": "https://cdn.example/video.m3u8",
+            },
+            "audio_tracks": [
+                {"group_id": "0_aac", "name": "(original)", "default": True, "uri": "https://cdn.example/audio.m3u8"}
+            ],
+            "formats": [
+                {
+                    "index": 0,
+                    "label": "720p • 1200 kbps (H.264)",
+                    "audio_group": "0_aac",
+                    "kind": "hls",
+                    "uri": "https://cdn.example/video.m3u8",
+                }
+            ],
+        }
+
+        with patch("app.inspect_dailymotion_url", return_value=mock_inspect_data), patch("app._dm_request_with_retry", side_effect=fake_fetch):
+            start_res = client.post(
+                "/api/dailymotion/download",
+                json={"url": "https://geo.dailymotion.com/player/xdcdz.html?video=k7DhLBB5XnbJ3eNd8YK"},
+            )
+            self.assertEqual(start_res.status_code, 200)
+            job_id = start_res.json()["job_id"]
+
+            status_data = {}
+            for _ in range(50):
+                st_res = client.get(f"/api/dailymotion/status/{job_id}")
+                status_data = st_res.json()
+                if status_data.get("status") in ("ready", "error"):
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(status_data.get("status"), "ready", f"Unexpected error: {status_data}")
+            self.assertGreater(status_data.get("file_size", 0), 100)
+            file_res = client.get(f"/api/dailymotion/file/{job_id}")
+            self.assertEqual(file_res.status_code, 200)
+            self.assertGreater(len(file_res.content), 100)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const batchCloseBtn = document.getElementById('batch-close-btn');
     const batchFromInput = document.getElementById('batch-from-input');
     const batchToInput = document.getElementById('batch-to-input');
+    const batchModeSelect = document.getElementById('batch-mode-select');
     const batchExecuteBtn = document.getElementById('batch-execute-btn');
     const batchNext5Btn = document.getElementById('batch-next-5-btn');
     const batchStatus = document.getElementById('batch-status');
@@ -92,6 +93,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const modalCopyLinkBtn = document.getElementById('modal-copy-link-btn');
     const modalCopyLinkText = document.getElementById('modal-copy-link-text');
     const modalOpenOriginalBtn = document.getElementById('modal-open-original-btn');
+    const modalDmAutoBox = document.getElementById('modal-dm-auto-box');
+    const modalDmStatusMsg = document.getElementById('modal-dm-status-msg');
+    const modalDmFormatSelect = document.getElementById('modal-dm-format-select');
+    const modalDmAutostartChk = document.getElementById('modal-dm-autostart-chk');
+    const modalDmDownloadBtn = document.getElementById('modal-dm-download-btn');
+    const modalDmDownloadText = document.getElementById('modal-dm-download-text');
+    const modalDmCancelBtn = document.getElementById('modal-dm-cancel-btn');
+    const modalDmProgressWrap = document.getElementById('modal-dm-progress-wrap');
+    const modalDmProgressFill = document.getElementById('modal-dm-progress-fill');
+    const modalDmProgressStage = document.getElementById('modal-dm-progress-stage');
+    const modalDmProgressPct = document.getElementById('modal-dm-progress-pct');
 
     // Cloud Sync Elements
     const syncModalBtn = document.getElementById('sync-modal-btn');
@@ -118,11 +130,14 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentModalStreamUrl = '';
     let currentModalEpisode = null;
     let isSyncing = false;
+    let activeModalSessionToken = 0;
+    let activeModalDmJobId = null;
 
     // LocalStorage Keys
     const LS_BOOKMARKS_KEY = 'theanimelink_bookmarks';
     const LS_PROGRESS_KEY = 'theanimelink_progress_v2';
     const LS_SYNC_KEY = 'theanimelink_sync_key';
+    const LS_DM_AUTOSTART_KEY = 'theanimelink_dm_autostart';
 
     // ----------------------------------------------------------------
     // 1. LOCALSTORAGE MANAGERS (Per-Anime Progress & Bookmarks)
@@ -1088,12 +1103,211 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // ----------------------------------------------------------------
-    // 7. EPISODE ACTION MODAL & STREAM EXTRACTION
+    // 7. EPISODE ACTION MODAL, DAILYMOTION MERGER & STREAM EXTRACTION
     // ----------------------------------------------------------------
+
+    function isDailymotionUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        return /(?:dailymotion\.com|dai\.ly)/i.test(url);
+    }
+
+    function triggerBrowserDownload(downloadUrl, filename) {
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        if (filename) a.download = filename;
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    }
+
+    async function runDailymotionDownloadJob({ url, formatIndex = null, filename = null, onProgress = null, onJobCreated = null, shouldAbort = null }) {
+        const startRes = await fetch('/api/dailymotion/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, format_index: formatIndex, filename })
+        });
+        const startData = await startRes.json();
+        if (!startRes.ok || !startData.success || !startData.job_id) {
+            throw new Error(startData.error || 'Failed to queue Dailymotion download.');
+        }
+
+        const jobId = startData.job_id;
+        if (onJobCreated) onJobCreated(jobId);
+
+        while (true) {
+            if (shouldAbort && shouldAbort()) {
+                throw new Error('Cancelled');
+            }
+            const statusRes = await fetch(`/api/dailymotion/status/${encodeURIComponent(jobId)}`);
+            const statusData = await statusRes.json();
+            if (!statusRes.ok || !statusData.success) {
+                throw new Error(statusData.error || 'Lost track of Dailymotion download job.');
+            }
+            if (onProgress) onProgress(statusData);
+
+            if (statusData.status === 'ready') {
+                return statusData;
+            }
+            if (statusData.status === 'error') {
+                throw new Error(statusData.error || 'Dailymotion merge/download failed.');
+            }
+            await new Promise(r => setTimeout(r, 700));
+        }
+    }
+
+    function resetModalDailymotionUI() {
+        activeModalDmJobId = null;
+        if (modalDmAutoBox) modalDmAutoBox.classList.add('hidden');
+        if (modalDmStatusMsg) {
+            modalDmStatusMsg.className = 'dm-status-msg';
+            modalDmStatusMsg.textContent = 'Detecting available Dailymotion video formats...';
+        }
+        if (modalDmFormatSelect) {
+            modalDmFormatSelect.innerHTML = '';
+            modalDmFormatSelect.classList.add('hidden');
+        }
+        if (modalDmDownloadBtn) modalDmDownloadBtn.disabled = false;
+        if (modalDmDownloadText) modalDmDownloadText.textContent = 'Download Merged MP4';
+        if (modalDmCancelBtn) modalDmCancelBtn.classList.add('hidden');
+        if (modalDmProgressWrap) modalDmProgressWrap.classList.add('hidden');
+        if (modalDmProgressFill) modalDmProgressFill.style.width = '0%';
+        if (modalDmProgressStage) modalDmProgressStage.textContent = 'Starting...';
+        if (modalDmProgressPct) modalDmProgressPct.textContent = '0%';
+        if (modalOpenStvBtn) {
+            modalOpenStvBtn.className = 'submit-btn full-width';
+        }
+    }
+
+    async function startModalDailymotionDownload(sessionToken) {
+        if (!currentModalStreamUrl || !isDailymotionUrl(currentModalStreamUrl)) return;
+
+        const fmtVal = modalDmFormatSelect && !modalDmFormatSelect.classList.contains('hidden')
+            ? parseInt(modalDmFormatSelect.value, 10)
+            : null;
+        const preferredName = currentSeriesData && currentModalEpisode
+            ? `${currentSeriesData.title} - Ep ${currentModalEpisode.num || ''}`
+            : null;
+
+        if (modalDmDownloadBtn) modalDmDownloadBtn.disabled = true;
+        if (modalDmDownloadText) modalDmDownloadText.textContent = 'Preparing & Merging MP4...';
+        if (modalDmCancelBtn) modalDmCancelBtn.classList.remove('hidden');
+        if (modalDmProgressWrap) modalDmProgressWrap.classList.remove('hidden');
+        if (modalDmProgressFill) modalDmProgressFill.style.width = '3%';
+        if (modalDmProgressStage) modalDmProgressStage.textContent = 'Connecting to Dailymotion...';
+        if (modalDmProgressPct) modalDmProgressPct.textContent = '3%';
+
+        if (currentSeriesData && currentModalEpisode) {
+            setAnimeProgress(currentSeriesData.url, currentModalEpisode);
+            renderEpisodeGrid();
+        }
+
+        try {
+            const readyJob = await runDailymotionDownloadJob({
+                url: currentModalStreamUrl,
+                formatIndex: Number.isInteger(fmtVal) ? fmtVal : null,
+                filename: preferredName,
+                shouldAbort: () => sessionToken !== activeModalSessionToken,
+                onJobCreated: (jid) => {
+                    if (sessionToken === activeModalSessionToken) {
+                        activeModalDmJobId = jid;
+                    }
+                },
+                onProgress: (st) => {
+                    if (sessionToken !== activeModalSessionToken) return;
+                    const pct = Math.max(2, Math.min(100, st.progress || 0));
+                    if (modalDmProgressFill) modalDmProgressFill.style.width = `${pct}%`;
+                    if (modalDmProgressPct) modalDmProgressPct.textContent = `${pct}%`;
+                    if (modalDmProgressStage) modalDmProgressStage.textContent = st.stage || 'Processing...';
+                }
+            });
+
+            if (sessionToken !== activeModalSessionToken) return;
+
+            if (modalDmProgressFill) modalDmProgressFill.style.width = '100%';
+            if (modalDmProgressPct) modalDmProgressPct.textContent = '100%';
+            if (modalDmProgressStage) modalDmProgressStage.textContent = `✓ ${readyJob.filename} (${readyJob.downloaded_mb} MB)`;
+            if (modalDmCancelBtn) modalDmCancelBtn.classList.add('hidden');
+            if (modalDmDownloadBtn) modalDmDownloadBtn.disabled = false;
+            if (modalDmDownloadText) modalDmDownloadText.textContent = '✓ Saved! Download MP4 Again';
+
+            triggerBrowserDownload(readyJob.download_url, readyJob.filename);
+            showToast(`Downloading ${readyJob.filename}`);
+        } catch (err) {
+            if (sessionToken !== activeModalSessionToken || err.message === 'Cancelled') return;
+            if (modalDmStatusMsg) {
+                modalDmStatusMsg.className = 'dm-status-msg error';
+                modalDmStatusMsg.textContent = `Auto-download failed: ${err.message}. You can still use SaveTheVideo below.`;
+            }
+            if (modalDmCancelBtn) modalDmCancelBtn.classList.add('hidden');
+            if (modalDmDownloadBtn) modalDmDownloadBtn.disabled = false;
+            if (modalDmDownloadText) modalDmDownloadText.textContent = 'Retry Merged MP4';
+        }
+    }
+
+    async function inspectModalDailymotion(streamUrl, sessionToken) {
+        if (!modalDmAutoBox) return;
+        modalDmAutoBox.classList.remove('hidden');
+        if (modalOpenStvBtn) {
+            modalOpenStvBtn.className = 'action-btn secondary full-width';
+        }
+        if (modalDmAutostartChk) {
+            modalDmAutostartChk.checked = localStorage.getItem(LS_DM_AUTOSTART_KEY) === 'true';
+        }
+
+        try {
+            const res = await fetch('/api/dailymotion/inspect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: streamUrl })
+            });
+            const info = await res.json();
+            if (sessionToken !== activeModalSessionToken) return;
+
+            if (!res.ok || !info.success || !info.formats || info.formats.length === 0) {
+                if (modalDmStatusMsg) {
+                    modalDmStatusMsg.className = 'dm-status-msg error';
+                    modalDmStatusMsg.textContent = info.error || 'Could not inspect Dailymotion qualities automatically.';
+                }
+                return;
+            }
+
+            if (modalDmFormatSelect) {
+                modalDmFormatSelect.innerHTML = '';
+                info.formats.forEach((fmt) => {
+                    const opt = document.createElement('option');
+                    opt.value = fmt.index;
+                    const isPicked = fmt.index === info.selected_index;
+                    opt.textContent = isPicked ? `★ ${fmt.label} (Auto-Picked)` : fmt.label;
+                    if (isPicked) opt.selected = true;
+                    modalDmFormatSelect.appendChild(opt);
+                });
+                modalDmFormatSelect.classList.remove('hidden');
+            }
+
+            if (modalDmStatusMsg) {
+                modalDmStatusMsg.className = 'dm-status-msg';
+                const selLabel = info.selected_format ? info.selected_format.label : 'Auto';
+                modalDmStatusMsg.textContent = `✓ ${info.selection_reason}: ${selLabel} + Default Audio`;
+            }
+
+            if (modalDmAutostartChk && modalDmAutostartChk.checked) {
+                startModalDailymotionDownload(sessionToken);
+            }
+        } catch (err) {
+            if (sessionToken !== activeModalSessionToken) return;
+            if (modalDmStatusMsg) {
+                modalDmStatusMsg.className = 'dm-status-msg error';
+                modalDmStatusMsg.textContent = 'Could not reach Dailymotion metadata. You can click Download to retry or use SaveTheVideo.';
+            }
+        }
+    }
 
     async function openEpisodeActionModal(episode) {
         if (!episode || !episode.url) return;
         currentModalEpisode = episode;
+        activeModalSessionToken += 1;
+        const sessionToken = activeModalSessionToken;
 
         // Show modal immediately so user sees responsiveness
         if (episodeModal) {
@@ -1105,6 +1319,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (modalOpenOriginalBtn) modalOpenOriginalBtn.href = episode.url;
 
         // Reset modal state
+        resetModalDailymotionUI();
         if (modalLoading) modalLoading.classList.remove('hidden');
         if (modalSuccess) modalSuccess.classList.add('hidden');
         if (modalFailed) modalFailed.classList.add('hidden');
@@ -1118,6 +1333,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({ url: episode.url })
             });
             const data = await res.json();
+            if (sessionToken !== activeModalSessionToken) return;
 
             modalLoading.classList.add('hidden');
 
@@ -1137,15 +1353,47 @@ document.addEventListener('DOMContentLoaded', () => {
                     setAnimeProgress(currentSeriesData.url, episode);
                     renderEpisodeGrid();
                 }
+
+                // Contingent on Dailymotion link: inspect & enable in-site automated download + merge
+                if (isDailymotionUrl(currentModalStreamUrl)) {
+                    inspectModalDailymotion(currentModalStreamUrl, sessionToken);
+                }
             } else {
                 modalErrorMsg.textContent = data.error || 'No direct video stream found on this episode page. You can still watch it on LuciferDonghua below.';
                 modalFailed.classList.remove('hidden');
             }
         } catch (err) {
+            if (sessionToken !== activeModalSessionToken) return;
             modalLoading.classList.add('hidden');
             modalErrorMsg.textContent = 'Network error while extracting video link. Please try opening on LuciferDonghua.';
             modalFailed.classList.remove('hidden');
         }
+    }
+
+    if (modalDmAutostartChk) {
+        modalDmAutostartChk.addEventListener('change', () => {
+            localStorage.setItem(LS_DM_AUTOSTART_KEY, modalDmAutostartChk.checked ? 'true' : 'false');
+        });
+    }
+
+    if (modalDmDownloadBtn) {
+        modalDmDownloadBtn.addEventListener('click', () => {
+            startModalDailymotionDownload(activeModalSessionToken);
+        });
+    }
+
+    if (modalDmCancelBtn) {
+        modalDmCancelBtn.addEventListener('click', async () => {
+            const jid = activeModalDmJobId;
+            activeModalSessionToken += 1;
+            if (jid) {
+                fetch(`/api/dailymotion/cancel/${encodeURIComponent(jid)}`, { method: 'POST' }).catch(() => {});
+            }
+            if (modalDmCancelBtn) modalDmCancelBtn.classList.add('hidden');
+            if (modalDmDownloadBtn) modalDmDownloadBtn.disabled = false;
+            if (modalDmDownloadText) modalDmDownloadText.textContent = 'Download Merged MP4';
+            if (modalDmProgressStage) modalDmProgressStage.textContent = 'Cancelled';
+        });
     }
 
     // Modal action click listeners to guarantee watched progress is recorded & synced
@@ -1181,19 +1429,26 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Close modal handlers
-    modalCloseBtn.addEventListener('click', () => {
+    function closeEpisodeModal() {
+        if (activeModalDmJobId && modalDmCancelBtn && !modalDmCancelBtn.classList.contains('hidden')) {
+            fetch(`/api/dailymotion/cancel/${encodeURIComponent(activeModalDmJobId)}`, { method: 'POST' }).catch(() => {});
+        }
+        activeModalSessionToken += 1;
+        activeModalDmJobId = null;
         episodeModal.classList.add('hidden');
-    });
+    }
+
+    modalCloseBtn.addEventListener('click', closeEpisodeModal);
 
     episodeModal.addEventListener('click', (e) => {
         if (e.target === episodeModal) {
-            episodeModal.classList.add('hidden');
+            closeEpisodeModal();
         }
     });
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && !episodeModal.classList.contains('hidden')) {
-            episodeModal.classList.add('hidden');
+            closeEpisodeModal();
         }
     });
 
@@ -1254,7 +1509,8 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        showBatchStatus(`Processing ${episodesInRange.length} episodes sequentially...`);
+        const mode = batchModeSelect ? batchModeSelect.value : 'auto_mp4';
+        showBatchStatus(`Processing ${episodesInRange.length} episodes (${mode === 'auto_mp4' ? 'Auto-Download MP4' : 'SaveTheVideo Tabs'})...`);
         batchExecuteBtn.disabled = true;
 
         for (let i = 0; i < episodesInRange.length; i++) {
@@ -1270,17 +1526,32 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = await res.json();
                 if (res.ok && data.success && data.links && data.links.length > 0) {
                     const streamLink = data.links[0];
-                    const saveTheVideoUrl = `https://www.savethevideo.com/home?url=${encodeURIComponent(streamLink)}`;
-                    window.open(saveTheVideoUrl, '_blank', 'noopener,noreferrer');
-                    setAnimeProgress(currentSeriesData.url, ep);
+                    if (mode === 'auto_mp4' && isDailymotionUrl(streamLink)) {
+                        const fname = `${currentSeriesData.title} - Ep ${ep.num || ''}`;
+                        const readyJob = await runDailymotionDownloadJob({
+                            url: streamLink,
+                            filename: fname,
+                            onProgress: (st) => {
+                                showBatchStatus(`Ep ${ep.num} (${i + 1}/${episodesInRange.length}): ${st.stage || 'Processing'} (${st.progress || 0}%)`);
+                            }
+                        });
+                        triggerBrowserDownload(readyJob.download_url, readyJob.filename);
+                        setAnimeProgress(currentSeriesData.url, ep);
+                        renderEpisodeGrid();
+                    } else {
+                        const saveTheVideoUrl = `https://www.savethevideo.com/home?url=${encodeURIComponent(streamLink)}`;
+                        window.open(saveTheVideoUrl, '_blank', 'noopener,noreferrer');
+                        setAnimeProgress(currentSeriesData.url, ep);
+                    }
                 }
             } catch (err) {
                 console.error(err);
+                showBatchStatus(`Ep ${ep.num} error: ${err.message}`, true);
             }
-            await new Promise(r => setTimeout(r, 1200));
+            await new Promise(r => setTimeout(r, 800));
         }
 
-        showBatchStatus(`✓ Done! Opened SaveTheVideo tabs for requested range.`);
+        showBatchStatus(`✓ Done! Processed ${episodesInRange.length} episodes.`);
         batchExecuteBtn.disabled = false;
         renderEpisodeGrid();
         syncWithCloud(false);
@@ -1365,33 +1636,95 @@ document.addEventListener('DOMContentLoaded', () => {
     function displayDirectResults(links, source) {
         directLinksList.innerHTML = '';
         directResultsCount.textContent = `${links.length} Link${links.length > 1 ? 's' : ''} Found`;
-        directResultsSource.textContent = `Source: ${source === 'iframe_selector' ? 'DOM iframe (#pembed)' : 'Dailymotion Fallback'}`;
+        const sourceLabel = source === 'direct_dailymotion'
+            ? 'Direct Dailymotion URL'
+            : (source === 'iframe_selector' ? 'DOM iframe (#pembed)' : 'Dailymotion Fallback');
+        directResultsSource.textContent = `Source: ${sourceLabel}`;
 
         if (directOpenAllBtn) {
             directOpenAllBtn.classList.toggle('hidden', links.length <= 1);
         }
 
         links.forEach((link, idx) => {
+            const isDm = isDailymotionUrl(link);
             const saveTheVideoUrl = `https://www.savethevideo.com/home?url=${encodeURIComponent(link)}`;
             const card = document.createElement('div');
-            card.className = 'link-card';
+            card.className = 'link-card link-card-col';
 
             card.innerHTML = `
-                <div class="link-info">
-                    <span class="link-index">#${idx + 1}</span>
-                    <span class="link-url" title="${escapeHtml(link)}">${escapeHtml(link)}</span>
+                <div class="link-card-top">
+                    <div class="link-info">
+                        <span class="link-index">#${idx + 1}</span>
+                        <span class="link-url" title="${escapeHtml(link)}">${escapeHtml(link)}</span>
+                    </div>
+                    <div class="link-actions-group">
+                        ${isDm ? `
+                        <button type="button" class="action-btn dm-download-btn dm-direct-dl-btn">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                            <span>Auto Download MP4 (720p &gt; 808p)</span>
+                        </button>
+                        ` : ''}
+                        <a href="${escapeHtml(saveTheVideoUrl)}" target="_blank" rel="noopener noreferrer" class="action-btn ${isDm ? 'secondary' : 'primary-action'}">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+                            <span>Open in SaveTheVideo</span>
+                        </a>
+                        <button type="button" class="action-btn secondary copy-raw-btn" data-url="${escapeHtml(link)}">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                            <span>Copy URL</span>
+                        </button>
+                    </div>
                 </div>
-                <div class="link-actions-group">
-                    <a href="${escapeHtml(saveTheVideoUrl)}" target="_blank" rel="noopener noreferrer" class="action-btn primary-action">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-                        <span>Open in SaveTheVideo</span>
-                    </a>
-                    <button type="button" class="action-btn secondary copy-raw-btn" data-url="${escapeHtml(link)}">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-                        <span>Copy URL</span>
-                    </button>
+                <div class="dm-progress-wrap dm-direct-progress hidden">
+                    <div class="dm-progress-bar-track">
+                        <div class="dm-progress-bar-fill" style="width: 0%"></div>
+                    </div>
+                    <div class="dm-progress-meta">
+                        <span class="dm-direct-stage">Starting...</span>
+                        <span class="dm-direct-pct">0%</span>
+                    </div>
                 </div>
             `;
+
+            const dmBtn = card.querySelector('.dm-direct-dl-btn');
+            if (dmBtn) {
+                const progWrap = card.querySelector('.dm-direct-progress');
+                const progFill = card.querySelector('.dm-progress-bar-fill');
+                const progStage = card.querySelector('.dm-direct-stage');
+                const progPct = card.querySelector('.dm-direct-pct');
+
+                dmBtn.addEventListener('click', async () => {
+                    dmBtn.disabled = true;
+                    const labelSpan = dmBtn.querySelector('span');
+                    labelSpan.textContent = 'Merging MP4...';
+                    progWrap.classList.remove('hidden');
+                    progFill.style.width = '4%';
+                    progStage.textContent = 'Inspecting Dailymotion streams...';
+                    progPct.textContent = '4%';
+
+                    try {
+                        const readyJob = await runDailymotionDownloadJob({
+                            url: link,
+                            onProgress: (st) => {
+                                const pct = Math.max(4, Math.min(100, st.progress || 0));
+                                progFill.style.width = `${pct}%`;
+                                progPct.textContent = `${pct}%`;
+                                progStage.textContent = st.stage || 'Processing...';
+                            }
+                        });
+                        progFill.style.width = '100%';
+                        progPct.textContent = '100%';
+                        progStage.textContent = `✓ ${readyJob.filename} (${readyJob.downloaded_mb} MB)`;
+                        labelSpan.textContent = '✓ Saved! Download Again';
+                        dmBtn.disabled = false;
+                        triggerBrowserDownload(readyJob.download_url, readyJob.filename);
+                        showToast(`Downloading ${readyJob.filename}`);
+                    } catch (err) {
+                        progStage.textContent = `Error: ${err.message}`;
+                        labelSpan.textContent = 'Retry Auto Download';
+                        dmBtn.disabled = false;
+                    }
+                });
+            }
 
             const copyBtn = card.querySelector('.copy-raw-btn');
             copyBtn.addEventListener('click', async () => {

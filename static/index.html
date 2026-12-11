@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css?v=2.5.0">
+    <link rel="stylesheet" href="/static/style.css?v=2.6.0">
 </head>
 <body>
     <div class="background-glow top-left"></div>
@@ -216,7 +216,7 @@
             <div class="section-top-bar">
                 <div>
                     <h2>Direct Episode URL Extractor</h2>
-                    <p class="subtitle">Paste an individual episode URL to extract and route to SaveTheVideo.</p>
+                    <p class="subtitle">Paste an episode or Dailymotion URL to auto-download MP4 (720p &gt; 808p) or route to SaveTheVideo.</p>
                 </div>
             </div>
             <form id="extract-form" class="extract-form">
@@ -345,7 +345,7 @@
                         <h4>⚡ Batch Download Episodes</h4>
                         <button type="button" id="batch-close-btn" class="icon-btn">&times;</button>
                     </div>
-                    <p class="batch-panel-desc">Quickly extract and open a sequence of episodes in SaveTheVideo tabs.</p>
+                    <p class="batch-panel-desc">Download a range of episodes automatically inside TheAnimeLink (720p &gt; 808p MP4) or open SaveTheVideo tabs.</p>
                     <div class="batch-inputs-row">
                         <div class="batch-input-group">
                             <label>From Episode #:</label>
@@ -355,8 +355,15 @@
                             <label>To Episode #:</label>
                             <input type="number" id="batch-to-input" min="1" placeholder="5" />
                         </div>
+                        <div class="batch-input-group">
+                            <label>Mode:</label>
+                            <select id="batch-mode-select" class="dm-format-select">
+                                <option value="auto_mp4" selected>Auto-Download MP4</option>
+                                <option value="savethevideo">SaveTheVideo Tabs</option>
+                            </select>
+                        </div>
                         <button type="button" id="batch-execute-btn" class="submit-btn">
-                            <span>Open Range</span>
+                            <span>Start Batch</span>
                         </button>
                         <button type="button" id="batch-next-5-btn" class="action-btn secondary">
                             <span>Next 5 Unwatched</span>
@@ -401,6 +408,38 @@
                     <div class="modal-stream-info">
                         <span class="stream-source-badge" id="modal-source-badge">Dailymotion Player</span>
                         <span class="stream-url-preview" id="modal-stream-url">https://...</span>
+                    </div>
+
+                    <!-- Integrated Automated Dailymotion MP4 Merger & Downloader -->
+                    <div id="modal-dm-auto-box" class="dm-auto-box hidden">
+                        <div class="dm-auto-header">
+                            <span class="dm-auto-title">⚡ Auto-Download Merged MP4</span>
+                            <span class="dm-auto-rule-badge">720p &gt; 808p • Lowest kbps • Default Audio</span>
+                        </div>
+                        <p id="modal-dm-status-msg" class="dm-status-msg">Detecting available Dailymotion video formats...</p>
+                        <div class="dm-controls-row">
+                            <select id="modal-dm-format-select" class="dm-format-select hidden" title="Video quality preference"></select>
+                        </div>
+                        <label class="dm-autostart-label" title="Automatically start downloading & merging MP4 right when clicking a Dailymotion episode">
+                            <input type="checkbox" id="modal-dm-autostart-chk" />
+                            <span>Auto-start download on episode click</span>
+                        </label>
+                        <div class="dm-btn-row">
+                            <button type="button" id="modal-dm-download-btn" class="submit-btn full-width dm-download-btn">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                                <span id="modal-dm-download-text">Download Merged MP4</span>
+                            </button>
+                            <button type="button" id="modal-dm-cancel-btn" class="action-btn danger hidden" title="Cancel download">Cancel</button>
+                        </div>
+                        <div id="modal-dm-progress-wrap" class="dm-progress-wrap hidden">
+                            <div class="dm-progress-bar-track">
+                                <div id="modal-dm-progress-fill" class="dm-progress-bar-fill" style="width: 0%"></div>
+                            </div>
+                            <div class="dm-progress-meta">
+                                <span id="modal-dm-progress-stage">Starting...</span>
+                                <span id="modal-dm-progress-pct">0%</span>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="modal-actions-primary">
@@ -505,6 +544,6 @@
     <!-- Global Toast -->
     <div id="toast" class="toast hidden">Copied to clipboard!</div>
 
-    <script src="/static/script.js?v=2.5.0"></script>
+    <script src="/static/script.js?v=2.6.0"></script>
 </body>
 </html>

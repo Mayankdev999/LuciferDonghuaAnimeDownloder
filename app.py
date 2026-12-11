@@ -1,10 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
+import uuid
 from typing import List, Optional
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests
@@ -155,6 +160,14 @@ def extract_dailymotion_fallback(html: str) -> List[str]:
 
 def extract_video_links(target_url: str) -> dict:
     """Extracts stream links with priority for #pembed Dailymotion, then global Dailymotion, then #pembed fallback."""
+    if is_dailymotion_link(target_url):
+        return {
+            "success": True,
+            "links": [target_url.strip()],
+            "source": "direct_dailymotion",
+            "error": None,
+        }
+
     raw_html, error = fetch_html(target_url)
     if error or not raw_html:
         return {
@@ -769,6 +782,681 @@ def sync_push_endpoint(req: SyncPushRequest):
         "series_progress_count": len(merged_vault["progress"]),
         "data": merged_vault,
     }
+
+
+# -------------------------------------------------------------
+# 6. DAILYMOTION NATIVE AUTO-DOWNLOADER & MERGER
+# -------------------------------------------------------------
+
+_DM_JOBS: dict = {}
+_DM_LOCK = threading.Lock()
+_DM_JOB_TTL_SECONDS = 1800  # 30 minutes
+_DM_MAX_FINISHED_AGE = 900  # 15 minutes after ready/error
+
+
+class DailymotionInspectRequest(BaseModel):
+    url: str = Field(..., description="Dailymotion embed or video URL")
+
+
+class DailymotionDownloadRequest(BaseModel):
+    url: str = Field(..., description="Dailymotion embed or video URL")
+    format_index: Optional[int] = Field(None, description="Optional index into inspected formats list; defaults to 720p (lowest kbps) > 808p (lowest kbps)")
+    filename: Optional[str] = Field(None, description="Preferred base filename without extension")
+
+
+def get_ffmpeg_exe() -> Optional[str]:
+    """Resolves FFmpeg executable from system PATH or imageio-ffmpeg package."""
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
+    try:
+        import imageio_ffmpeg  # type: ignore
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def sanitize_filename(name: str, fallback: str = "episode") -> str:
+    """Sanitizes a string into a safe MP4 filename stem."""
+    if not name or not isinstance(name, str):
+        return fallback
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    if not cleaned:
+        return fallback
+    return cleaned[:140]
+
+
+def extract_dailymotion_video_id(url: str) -> Optional[str]:
+    """Extracts the Dailymotion video ID from embed, geo player, watch, or dai.ly URLs."""
+    if not url or not isinstance(url, str):
+        return None
+    raw = url.strip()
+    parsed = urlparse(raw)
+    qs = parse_qs(parsed.query)
+    if "video" in qs and qs["video"]:
+        vid = qs["video"][0].strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{5,32}", vid):
+            return vid
+
+    patterns = [
+        r"/embed/video/([A-Za-z0-9_-]{5,32})",
+        r"/video/([A-Za-z0-9_-]{5,32})",
+        r"dai\.ly/([A-Za-z0-9_-]{5,32})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, raw, re.I)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _dm_request_with_retry(url: str, tries: int = 4, timeout: int = 25, binary: bool = False):
+    """Fetches a Dailymotion API/CDN resource using Chrome 124 TLS impersonation with retries."""
+    headers = {
+        "Referer": "https://geo.dailymotion.com/",
+        "Origin": "https://geo.dailymotion.com",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    last_err = None
+    for attempt in range(tries):
+        try:
+            resp = requests.get(
+                url,
+                impersonate="chrome124",
+                timeout=timeout,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.content if binary else resp.text
+        except Exception as e:
+            last_err = e
+            if attempt < tries - 1:
+                time.sleep(0.4 * (attempt + 1))
+    raise RuntimeError(f"Failed fetching Dailymotion resource: {last_err}")
+
+
+def parse_m3u8_attributes(attr_str: str) -> dict:
+    """Parses HLS tag attributes safely, preserving commas inside quoted values."""
+    attrs = {}
+    for key, val in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', attr_str or ""):
+        v = val.strip()
+        if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+            v = v[1:-1]
+        attrs[key] = v
+    return attrs
+
+
+def _friendly_codec_label(codecs_str: str) -> str:
+    """Maps raw HLS CODECS string into human-readable codec name."""
+    c = (codecs_str or "").lower()
+    if "av01" in c:
+        return "AV1"
+    if "hev1" in c or "hvc1" in c:
+        return "HEVC"
+    if "avc1" in c:
+        return "H.264"
+    if "vp9" in c or "vp09" in c:
+        return "VP9"
+    return codecs_str or "MP4"
+
+
+def parse_dailymotion_master_m3u8(master_text: str, master_url: str) -> dict:
+    """Parses a Dailymotion master M3U8 manifest into video variants and audio tracks."""
+    lines = [line.strip() for line in (master_text or "").splitlines() if line.strip()]
+    audio_tracks = []
+    video_variants = []
+
+    for idx, line in enumerate(lines):
+        if line.startswith("#EXT-X-MEDIA:"):
+            attrs = parse_m3u8_attributes(line[len("#EXT-X-MEDIA:"):])
+            if attrs.get("TYPE", "").upper() == "AUDIO" and attrs.get("URI"):
+                audio_tracks.append({
+                    "group_id": attrs.get("GROUP-ID", ""),
+                    "name": attrs.get("NAME", "(original)"),
+                    "default": attrs.get("DEFAULT", "").upper() == "YES",
+                    "autoselect": attrs.get("AUTOSELECT", "").upper() == "YES",
+                    "uri": urljoin(master_url, attrs["URI"]),
+                })
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            attrs = parse_m3u8_attributes(line[len("#EXT-X-STREAM-INF:"):])
+            # Next non-comment line is the stream URI
+            stream_uri = ""
+            for j in range(idx + 1, len(lines)):
+                if not lines[j].startswith("#"):
+                    stream_uri = urljoin(master_url, lines[j])
+                    break
+            if not stream_uri:
+                continue
+
+            bandwidth = int(attrs.get("BANDWIDTH", "0") or "0")
+            kbps = round(bandwidth / 1000) if bandwidth else 0
+            res_str = attrs.get("RESOLUTION", "")
+            width, height = 0, 0
+            if "x" in res_str.lower():
+                parts = res_str.lower().split("x", 1)
+                try:
+                    width = int(parts[0])
+                    height = int(parts[1])
+                except ValueError:
+                    width, height = 0, 0
+
+            name_tag = attrs.get("NAME", "").strip()
+            if not height and name_tag.isdigit():
+                height = int(name_tag)
+
+            codecs = attrs.get("CODECS", "")
+            codec_label = _friendly_codec_label(codecs)
+
+            video_variants.append({
+                "index": len(video_variants),
+                "width": width,
+                "height": height,
+                "resolution": f"{width}x{height}" if width and height else (name_tag or "unknown"),
+                "name": name_tag or (str(height) if height else "unknown"),
+                "bandwidth": bandwidth,
+                "kbps": kbps,
+                "codecs": codecs,
+                "codec_label": codec_label,
+                "audio_group": attrs.get("AUDIO", ""),
+                "uri": stream_uri,
+                "kind": "hls",
+                "label": f"{height or name_tag}p • {kbps} kbps ({codec_label})",
+            })
+
+    return {
+        "audio_tracks": audio_tracks,
+        "video_variants": video_variants,
+    }
+
+
+def select_preferred_dailymotion_variant(variants: list) -> tuple[Optional[dict], str]:
+    """Selects video stream using rule: 720 (lowest kbps) > 808 (lowest kbps), with sensible fallbacks."""
+    if not variants:
+        return None, "No video variants available"
+
+    def _bitrate_key(v: dict) -> tuple:
+        bw = v.get("bandwidth") or 0
+        # Sort unknown bitrate (0) after known positive bitrates
+        return (0 if bw > 0 else 1, bw, v.get("index", 0))
+
+    # Tier 1: Exact pixel height 720 (lowest kbps)
+    h720 = [v for v in variants if v.get("height") == 720]
+    if h720:
+        chosen = sorted(h720, key=_bitrate_key)[0]
+        return chosen, "Matched 720p (lowest kbps)"
+
+    # Tier 2: Exact pixel height 808 (lowest kbps — standard 2.35:1 1080p ultrawide height)
+    h808 = [v for v in variants if v.get("height") == 808]
+    if h808:
+        chosen = sorted(h808, key=_bitrate_key)[0]
+        return chosen, "720p unavailable; matched 808p (lowest kbps)"
+
+    # Fallback 1: Dailymotion stream tag NAME="720" (e.g. 1280x536 if neither 720 nor 808 pixel height exists)
+    n720 = [v for v in variants if str(v.get("name", "")).strip() == "720"]
+    if n720:
+        chosen = sorted(n720, key=_bitrate_key)[0]
+        return chosen, "Matched Dailymotion '720' tier (lowest kbps)"
+
+    # Fallback 2: Highest resolution <= 1080p, lowest kbps at that resolution
+    hd_or_less = [v for v in variants if 0 < (v.get("height") or 0) <= 1080]
+    if hd_or_less:
+        chosen = sorted(hd_or_less, key=lambda v: (-v.get("height", 0), _bitrate_key(v)))[0]
+        return chosen, f"720p/808p unavailable; fallback to {chosen.get('height')}p"
+
+    # Fallback 3: Lowest overall positive bitrate variant
+    chosen = sorted(variants, key=_bitrate_key)[0]
+    return chosen, "Fallback to default available format"
+
+
+def select_default_audio_track(audio_tracks: list, preferred_group_id: Optional[str]) -> Optional[dict]:
+    """Selects the default matching audio track (mirroring SaveTheVideo Merge default audio)."""
+    if not audio_tracks:
+        return None
+    if preferred_group_id:
+        matching = [a for a in audio_tracks if a.get("group_id") == preferred_group_id]
+        if matching:
+            defaults = [a for a in matching if a.get("default")]
+            return defaults[0] if defaults else matching[0]
+    defaults = [a for a in audio_tracks if a.get("default")]
+    return defaults[0] if defaults else audio_tracks[0]
+
+
+def inspect_dailymotion_url(url: str) -> dict:
+    """Inspects a Dailymotion URL, resolves available formats, and applies 720 > 808 preference."""
+    video_id = extract_dailymotion_video_id(url)
+    if not video_id:
+        return {
+            "success": False,
+            "error": "Could not extract a valid Dailymotion video ID from this URL.",
+        }
+
+    meta_url = (
+        f"https://www.dailymotion.com/player/metadata/video/{quote(video_id)}"
+        f"?embedder=https://luciferdonghua.in/&integration=inline"
+    )
+    try:
+        meta_text = _dm_request_with_retry(meta_url, tries=3, timeout=20, binary=False)
+        meta = json.loads(meta_text)
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"Failed to fetch Dailymotion metadata: {str(e)}",
+        }
+
+    if isinstance(meta, dict) and meta.get("error"):
+        err_msg = meta["error"].get("message") if isinstance(meta["error"], dict) else str(meta["error"])
+        return {"success": False, "error": f"Dailymotion error: {err_msg}"}
+
+    title = meta.get("title") or f"Dailymotion_{video_id}"
+    duration = meta.get("duration") or 0
+    qualities = meta.get("qualities") or {}
+
+    variants = []
+    audio_tracks = []
+    master_url = None
+
+    auto_list = qualities.get("auto") or []
+    if auto_list and isinstance(auto_list, list) and auto_list[0].get("url"):
+        master_url = auto_list[0]["url"]
+        try:
+            master_text = _dm_request_with_retry(master_url, tries=3, timeout=20, binary=False)
+            parsed = parse_dailymotion_master_m3u8(master_text, master_url)
+            variants = parsed["video_variants"]
+            audio_tracks = parsed["audio_tracks"]
+        except Exception as e:
+            return {"success": False, "error": f"Failed to load Dailymotion HLS manifest: {str(e)}"}
+
+    # Progressive fallback if no HLS auto manifest variants were found
+    if not variants:
+        for q_key, q_items in qualities.items():
+            if q_key == "auto" or not isinstance(q_items, list):
+                continue
+            for item in q_items:
+                if item.get("url"):
+                    h = int(q_key) if str(q_key).isdigit() else 0
+                    variants.append({
+                        "index": len(variants),
+                        "width": 0,
+                        "height": h,
+                        "resolution": f"{h}p" if h else q_key,
+                        "name": str(q_key),
+                        "bandwidth": 0,
+                        "kbps": 0,
+                        "codecs": item.get("type", "video/mp4"),
+                        "codec_label": "MP4",
+                        "audio_group": "",
+                        "uri": item["url"],
+                        "kind": "progressive",
+                        "label": f"{q_key}p (Direct MP4)",
+                    })
+
+    if not variants:
+        return {"success": False, "error": "No downloadable video streams were exposed by Dailymotion."}
+
+    preferred, reason = select_preferred_dailymotion_variant(variants)
+    default_audio = select_default_audio_track(audio_tracks, preferred.get("audio_group") if preferred else None)
+
+    return {
+        "success": True,
+        "video_id": video_id,
+        "title": title,
+        "duration": duration,
+        "selected_index": preferred["index"] if preferred else 0,
+        "selection_reason": reason,
+        "selected_format": preferred,
+        "default_audio": default_audio,
+        "audio_tracks": audio_tracks,
+        "formats": variants,
+        "ffmpeg_available": get_ffmpeg_exe() is not None,
+    }
+
+
+def _cleanup_expired_dm_jobs():
+    """Removes old finished or stale Dailymotion download jobs and their temp directories."""
+    now = time.time()
+    to_remove = []
+    with _DM_LOCK:
+        for jid, job in list(_DM_JOBS.items()):
+            age = now - job.get("created_at", now)
+            finished_at = job.get("finished_at")
+            if age > _DM_JOB_TTL_SECONDS or (finished_at and (now - finished_at) > _DM_MAX_FINISHED_AGE):
+                to_remove.append((jid, job.get("temp_dir")))
+                _DM_JOBS.pop(jid, None)
+    for _, tdir in to_remove:
+        if tdir and os.path.isdir(tdir):
+            shutil.rmtree(tdir, ignore_errors=True)
+
+
+def _update_dm_job(job_id: str, **fields):
+    with _DM_LOCK:
+        if job_id in _DM_JOBS:
+            _DM_JOBS[job_id].update(fields)
+
+
+def _is_dm_job_cancelled(job_id: str) -> bool:
+    with _DM_LOCK:
+        job = _DM_JOBS.get(job_id)
+        return bool(job and job.get("cancelled"))
+
+
+def _parse_child_m3u8(playlist_text: str, playlist_url: str) -> tuple[Optional[str], list]:
+    """Extracts optional #EXT-X-MAP init segment URI and ordered segment URLs from a media playlist."""
+    init_uri = None
+    segment_uris = []
+    for raw_line in (playlist_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            attrs = parse_m3u8_attributes(line[len("#EXT-X-MAP:"):])
+            if attrs.get("URI"):
+                init_uri = urljoin(playlist_url, attrs["URI"])
+        elif not line.startswith("#"):
+            segment_uris.append(urljoin(playlist_url, line))
+    return init_uri, segment_uris
+
+
+def _download_hls_track(
+    playlist_url: str,
+    dest_path: str,
+    job_id: str,
+    on_segment_done,
+) -> int:
+    """Downloads an HLS track (init + segments) using bounded concurrency and writes sequentially to disk."""
+    pl_text = _dm_request_with_retry(playlist_url, tries=4, timeout=25, binary=False)
+    init_uri, seg_uris = _parse_child_m3u8(pl_text, playlist_url)
+    if not seg_uris:
+        raise RuntimeError("Empty HLS segment playlist returned by Dailymotion.")
+
+    items = []
+    if init_uri:
+        items.append((0, init_uri))
+    offset = 1 if init_uri else 0
+    for idx, su in enumerate(seg_uris):
+        items.append((idx + offset, su))
+
+    total_bytes = 0
+    seg_dir = f"{dest_path}_parts"
+    os.makedirs(seg_dir, exist_ok=True)
+
+    def fetch_slot(slot_idx: int, uri: str) -> int:
+        if _is_dm_job_cancelled(job_id):
+            raise RuntimeError("Download cancelled by user.")
+        data = _dm_request_with_retry(uri, tries=4, timeout=35, binary=True)
+        part_path = os.path.join(seg_dir, f"{slot_idx:06d}.part")
+        with open(part_path, "wb") as pf:
+            pf.write(data)
+        return len(data)
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(fetch_slot, slot_idx, uri) for slot_idx, uri in items]
+            for fut in as_completed(futures):
+                if _is_dm_job_cancelled(job_id):
+                    raise RuntimeError("Download cancelled by user.")
+                chunk_bytes = fut.result()
+                total_bytes += chunk_bytes
+                on_segment_done(chunk_bytes)
+
+        with open(dest_path, "wb") as out_f:
+            for slot_idx, _ in items:
+                part_path = os.path.join(seg_dir, f"{slot_idx:06d}.part")
+                with open(part_path, "rb") as pf:
+                    shutil.copyfileobj(pf, out_f)
+                os.remove(part_path)
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
+
+    return total_bytes
+
+
+def _run_dailymotion_download_job(
+    job_id: str,
+    url: str,
+    format_index: Optional[int],
+    custom_filename: Optional[str],
+):
+    """Background worker that downloads selected Dailymotion video + default audio and merges to MP4."""
+    temp_dir = tempfile.mkdtemp(prefix=f"tal_dm_{job_id}_")
+    _update_dm_job(job_id, temp_dir=temp_dir, status="inspecting", stage="Inspecting Dailymotion streams...", progress=2)
+
+    try:
+        info = inspect_dailymotion_url(url)
+        if not info.get("success"):
+            raise RuntimeError(info.get("error") or "Failed to inspect Dailymotion video.")
+
+        if _is_dm_job_cancelled(job_id):
+            raise RuntimeError("Download cancelled by user.")
+
+        formats = info["formats"]
+        chosen = None
+        reason = info.get("selection_reason", "")
+        if format_index is not None and 0 <= format_index < len(formats):
+            chosen = formats[format_index]
+            reason = "User-selected format"
+        else:
+            chosen = info.get("selected_format") or formats[0]
+
+        audio_tracks = info.get("audio_tracks") or []
+        audio_track = select_default_audio_track(audio_tracks, chosen.get("audio_group"))
+
+        stem = sanitize_filename(custom_filename or info.get("title") or f"dailymotion_{info.get('video_id')}", fallback="episode")
+        final_filename = f"{stem}.mp4"
+        output_path = os.path.join(temp_dir, "merged_output.mp4")
+
+        _update_dm_job(
+            job_id,
+            status="downloading",
+            selected_label=chosen.get("label", ""),
+            selection_reason=reason,
+            filename=final_filename,
+            stage=f"Downloading {chosen.get('label', 'video')}...",
+            progress=5,
+        )
+
+        # Direct progressive fallback (if no HLS)
+        if chosen.get("kind") == "progressive":
+            raw_bytes = _dm_request_with_retry(chosen["uri"], tries=3, timeout=120, binary=True)
+            with open(output_path, "wb") as f:
+                f.write(raw_bytes)
+            _update_dm_job(
+                job_id,
+                status="ready",
+                progress=100,
+                stage="Ready to save!",
+                downloaded_mb=round(len(raw_bytes) / (1024 * 1024), 2),
+                output_path=output_path,
+                file_size=len(raw_bytes),
+                download_url=f"/api/dailymotion/file/{job_id}",
+                finished_at=time.time(),
+            )
+            return
+
+        # Pre-count total segments across video + audio for accurate live progress
+        v_pl_text = _dm_request_with_retry(chosen["uri"], tries=4, timeout=25, binary=False)
+        v_init, v_segs = _parse_child_m3u8(v_pl_text, chosen["uri"])
+        total_parts = len(v_segs) + (1 if v_init else 0)
+
+        a_parts = 0
+        if audio_track and audio_track.get("uri"):
+            a_pl_text = _dm_request_with_retry(audio_track["uri"], tries=4, timeout=25, binary=False)
+            a_init, a_segs = _parse_child_m3u8(a_pl_text, audio_track["uri"])
+            a_parts = len(a_segs) + (1 if a_init else 0)
+            total_parts += a_parts
+
+        state = {"done_parts": 0, "bytes": 0, "lock": threading.Lock()}
+
+        def on_part(byte_count: int):
+            with state["lock"]:
+                state["done_parts"] += 1
+                state["bytes"] += byte_count
+                done = state["done_parts"]
+                total = max(total_parts, 1)
+                pct = min(88, 6 + int((done / total) * 82))
+                mb = round(state["bytes"] / (1024 * 1024), 1)
+            _update_dm_job(
+                job_id,
+                progress=pct,
+                downloaded_mb=mb,
+                stage=f"Downloading video & default audio ({done}/{total} parts, {mb} MB)...",
+            )
+
+        video_track_path = os.path.join(temp_dir, "video_track.mp4")
+        _download_hls_track(chosen["uri"], video_track_path, job_id, on_part)
+
+        audio_track_path = None
+        if audio_track and audio_track.get("uri"):
+            audio_track_path = os.path.join(temp_dir, "audio_track.mp4")
+            _download_hls_track(audio_track["uri"], audio_track_path, job_id, on_part)
+
+        if _is_dm_job_cancelled(job_id):
+            raise RuntimeError("Download cancelled by user.")
+
+        _update_dm_job(job_id, status="merging", progress=92, stage="Merging video + audio into MP4...")
+
+        ffmpeg_exe = get_ffmpeg_exe()
+        if not ffmpeg_exe:
+            if not audio_track_path:
+                shutil.move(video_track_path, output_path)
+            else:
+                raise RuntimeError("FFmpeg is not installed on this server to merge audio and video.")
+        else:
+            cmd = [ffmpeg_exe, "-y", "-i", video_track_path]
+            if audio_track_path:
+                cmd.extend(["-i", audio_track_path, "-map", "0:v:0", "-map", "1:a:0"])
+            cmd.extend(["-c", "copy", "-movflags", "+faststart", output_path])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode != 0 or not os.path.exists(output_path):
+                err_tail = (proc.stderr or "")[-400:]
+                raise RuntimeError(f"FFmpeg merge failed (code {proc.returncode}): {err_tail}")
+
+        # Remove raw track inputs immediately after merge to keep disk footprint minimal
+        for p in (video_track_path, audio_track_path):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+        final_size = os.path.getsize(output_path)
+        _update_dm_job(
+            job_id,
+            status="ready",
+            progress=100,
+            stage="Merged MP4 Ready!",
+            downloaded_mb=round(final_size / (1024 * 1024), 2),
+            output_path=output_path,
+            file_size=final_size,
+            download_url=f"/api/dailymotion/file/{job_id}",
+            finished_at=time.time(),
+        )
+    except Exception as exc:
+        _update_dm_job(
+            job_id,
+            status="error",
+            progress=0,
+            stage="Download failed",
+            error=str(exc),
+            finished_at=time.time(),
+        )
+
+
+@app.post("/api/dailymotion/inspect")
+def dailymotion_inspect_endpoint(payload: DailymotionInspectRequest):
+    """Inspects a Dailymotion URL and returns formats plus the auto-selected 720 > 808 option."""
+    return inspect_dailymotion_url(payload.url)
+
+
+@app.post("/api/dailymotion/download")
+def dailymotion_download_endpoint(payload: DailymotionDownloadRequest):
+    """Starts an asynchronous background Dailymotion download + FFmpeg MP4 merge job."""
+    _cleanup_expired_dm_jobs()
+    vid = extract_dailymotion_video_id(payload.url)
+    if not vid:
+        return {"success": False, "error": "Invalid Dailymotion URL."}
+
+    job_id = uuid.uuid4().hex[:12]
+    with _DM_LOCK:
+        _DM_JOBS[job_id] = {
+            "job_id": job_id,
+            "video_id": vid,
+            "status": "queued",
+            "progress": 0,
+            "stage": "Queued...",
+            "downloaded_mb": 0,
+            "selected_label": "",
+            "selection_reason": "",
+            "filename": "",
+            "file_size": 0,
+            "download_url": "",
+            "output_path": "",
+            "temp_dir": "",
+            "error": None,
+            "cancelled": False,
+            "created_at": time.time(),
+            "finished_at": None,
+        }
+
+    t = threading.Thread(
+        target=_run_dailymotion_download_job,
+        args=(job_id, payload.url, payload.format_index, payload.filename),
+        daemon=True,
+    )
+    t.start()
+
+    return {"success": True, "job_id": job_id}
+
+
+@app.get("/api/dailymotion/status/{job_id}")
+def dailymotion_status_endpoint(job_id: str):
+    """Returns current progress and download URL (when ready) for a Dailymotion merge job."""
+    with _DM_LOCK:
+        job = _DM_JOBS.get(job_id)
+        if not job:
+            return {"success": False, "status": "not_found", "error": "Download job expired or not found."}
+        return {
+            "success": True,
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "stage": job["stage"],
+            "downloaded_mb": job["downloaded_mb"],
+            "selected_label": job["selected_label"],
+            "selection_reason": job["selection_reason"],
+            "filename": job["filename"],
+            "file_size": job["file_size"],
+            "download_url": job["download_url"],
+            "error": job["error"],
+        }
+
+
+@app.get("/api/dailymotion/file/{job_id}")
+def dailymotion_file_endpoint(job_id: str):
+    """Serves the merged MP4 file as a browser download attachment."""
+    with _DM_LOCK:
+        job = _DM_JOBS.get(job_id)
+        if not job or job.get("status") != "ready":
+            return {"success": False, "error": "Merged file is not ready or has expired."}
+        output_path = job.get("output_path", "")
+        filename = job.get("filename") or "episode.mp4"
+
+    if not output_path or not os.path.exists(output_path):
+        return {"success": False, "error": "Merged output file no longer exists on disk."}
+
+    return FileResponse(
+        path=output_path,
+        media_type="video/mp4",
+        filename=filename,
+    )
+
+
+@app.post("/api/dailymotion/cancel/{job_id}")
+def dailymotion_cancel_endpoint(job_id: str):
+    """Cancels an in-progress Dailymotion download job."""
+    with _DM_LOCK:
+        job = _DM_JOBS.get(job_id)
+        if not job:
+            return {"success": False, "error": "Job not found."}
+        job["cancelled"] = True
+    return {"success": True, "job_id": job_id}
 
 
 # -------------------------------------------------------------
